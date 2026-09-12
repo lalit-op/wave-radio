@@ -1,0 +1,6 @@
+{
+  "name": "Wave Radio",
+  "description": "Premium Cyberpunk Radio App with Background Playback & Pro EQ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

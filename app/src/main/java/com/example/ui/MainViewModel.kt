@@ -128,6 +128,11 @@ class MainViewModel(
     )
 
     // UI Customization Preferences
+    private val _websiteOpenMode = MutableStateFlow(
+        WebsiteOpenMode.fromKey(sharedPreferences.getString("website_open_mode", WebsiteOpenMode.ASK_EVERY_TIME.name))
+    )
+    val websiteOpenMode: StateFlow<WebsiteOpenMode> = _websiteOpenMode.asStateFlow()
+
     private val _accentColorId = MutableStateFlow(sharedPreferences.getString("accent_color_id", "pink") ?: "pink")
     val accentColorId: StateFlow<String> = _accentColorId.asStateFlow()
 
@@ -531,6 +536,11 @@ class MainViewModel(
     }
 
     // UI customizer state adjustments
+    fun setWebsiteOpenMode(mode: WebsiteOpenMode) {
+        _websiteOpenMode.value = mode
+        sharedPreferences.edit().putString("website_open_mode", mode.name).apply()
+    }
+
     fun setAccentColor(id: String) {
         _accentColorId.value = id
         sharedPreferences.edit().putString("accent_color_id", id).apply()

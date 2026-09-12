@@ -67,6 +67,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.Station
 import com.example.ui.theme.CyberTheme
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -91,461 +94,320 @@ fun Modifier.glassPanel(style: String, accentId: String): Modifier {
 }
 
 // ============================================================
-//  ANIMATED WAVE RADIO SPLASH SCREEN (MATCHING VIDEO SEQUENCE)
+//  CLEAN, PREMIUM WAVE RADIO SPLASH SCREEN
 // ============================================================
 @Composable
 fun SplashScreen(onNavigateToMain: () -> Unit) {
-    // Stage 1: W soundwave icon
-    val wAlpha = remember { Animatable(0f) }
-    val wScale = remember { Animatable(0.4f) }
+    // 0.0 – 0.5 sec: Dark background + subtle ambient atmospheric glow
+    val ambientGlowAlpha = remember { Animatable(0f) }
 
-    // Stage 2: Headphones descending
-    val headphonesOffset = remember { Animatable(-160f) }
-    val headphonesAlpha = remember { Animatable(0f) }
+    // 0.5 – 1.5 sec: Wave Radio logo smoothly fades and scales in + subtle glow
+    val logoAlpha = remember { Animatable(0f) }
+    val logoScale = remember { Animatable(0.88f) }
+    val logoGlowAlpha = remember { Animatable(0f) }
 
-    // Stage 3: Equalizer spectrum bars
-    val equalizerAlpha = remember { Animatable(0f) }
-
-    // Stage 4: "WAVE" text & side glow lines
-    val waveTextAlpha = remember { Animatable(0f) }
-    val waveTextOffsetY = remember { Animatable(30f) }
-    val sideLinesWidth = remember { Animatable(0f) }
-
-    // Stage 5: "RADIO" text
-    val radioTextAlpha = remember { Animatable(0f) }
-
-    // Stage 6: Tagline text & particles
-    val sloganAlpha = remember { Animatable(0f) }
-
-    // Continuous pulse transition for ambient smoke fog
+    // 1.5 – 3.2 sec: Subtle breathing/glow animation (no bouncing)
     val infiniteTransition = rememberInfiniteTransition(label = "splash_infinite")
-    val smokePulse by infiniteTransition.animateFloat(
-        initialValue = 0.6f,
-        targetValue = 1.0f,
+    val breathingScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.025f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2500, easing = FastOutSlowInEasing),
+            animation = tween(1700, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "smoke_pulse"
+        label = "breathing_scale"
+    )
+    val glowPulse by infiniteTransition.animateFloat(
+        initialValue = 0.8f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "glow_pulse"
     )
 
-    // Sequence trigger
+    // 3.2 – 4.2 sec: "WAVE RADIO" title
+    val titleAlpha = remember { Animatable(0f) }
+    val titleOffsetY = remember { Animatable(18f) }
+
+    // 4.0 – 4.7 sec: "FEEL THE MUSIC. LIVE THE WAVE." tagline
+    val taglineAlpha = remember { Animatable(0f) }
+    val taglineOffsetY = remember { Animatable(12f) }
+
+    // 4.7 – 5.0 sec: Smooth fade-out of splash screen into Home screen
+    val splashOverallAlpha = remember { Animatable(1f) }
+
+    // Sequence trigger (Exact 5.0-second timeline)
     LaunchedEffect(Unit) {
-        // Step 1: Reveal 'W' soundwave logo (0.2s)
-        delay(200)
-        wAlpha.animateTo(1f, tween(600))
-        wScale.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow))
+        // 0.0 – 0.5 sec: Dark background appears with ambient glow
+        ambientGlowAlpha.animateTo(1f, tween(500, easing = LinearEasing))
 
-        // Step 2: Descend headphones from top onto 'W' (0.8s)
-        headphonesAlpha.animateTo(1f, tween(300))
-        headphonesOffset.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow))
+        // 0.5 – 1.5 sec: Wave Radio logo smoothly fades and scales in
+        coroutineScope {
+            launch {
+                logoAlpha.animateTo(1f, tween(1000, easing = FastOutSlowInEasing))
+            }
+            launch {
+                logoScale.animateTo(1f, tween(1000, easing = FastOutSlowInEasing))
+            }
+            launch {
+                logoGlowAlpha.animateTo(0.85f, tween(1000, easing = FastOutSlowInEasing))
+            }
+        }
 
-        // Step 3: Reveal equalizer spectrum bars (1.3s)
-        equalizerAlpha.animateTo(1f, tween(500))
+        // 1.5 – 3.2 sec: Keep logo centered with subtle breathing/glow (1700ms)
+        delay(1700)
 
-        // Step 4: Reveal "WAVE" title & expanding side lines (1.8s)
-        waveTextAlpha.animateTo(1f, tween(400))
-        waveTextOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-        sideLinesWidth.animateTo(50f, tween(600, easing = FastOutSlowInEasing))
+        // 3.2 – 4.2 sec: "WAVE RADIO" appears under the logo (starts at 3.2s)
+        launch {
+            titleAlpha.animateTo(1f, tween(800, easing = FastOutSlowInEasing))
+        }
+        launch {
+            titleOffsetY.animateTo(0f, tween(800, easing = FastOutSlowInEasing))
+        }
 
-        // Step 5: Reveal "RADIO" subtitle (2.4s)
-        radioTextAlpha.animateTo(1f, tween(500))
+        // 4.0 – 4.7 sec: Tagline appears (at 4.0s, which is 800ms after 3.2s)
+        delay(800)
+        launch {
+            taglineAlpha.animateTo(1f, tween(700, easing = FastOutSlowInEasing))
+        }
+        launch {
+            taglineOffsetY.animateTo(0f, tween(700, easing = FastOutSlowInEasing))
+        }
 
-        // Step 6: Reveal slogan (2.9s)
-        sloganAlpha.animateTo(1f, tween(600))
+        // 4.7 – 5.0 sec: Fade out the splash screen smoothly (at 4.7s, which is 700ms after 4.0s)
+        delay(700)
+        splashOverallAlpha.animateTo(0f, tween(300, easing = LinearEasing))
 
-        // Hold and transition to main app
-        delay(1800)
+        // 5.0 sec: Transition to Main Home
         onNavigateToMain()
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF060812)),
+            .graphicsLayer {
+                alpha = splashOverallAlpha.value
+            }
+            .background(Color(0xFF050711)),
         contentAlignment = Alignment.Center
     ) {
-        // --- 1. AMBIENT NEON SMOKE & GLOW BACKGROUND ---
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val width = size.width
-            val height = size.height
+        // --- 1. SUBTLE BLUE, PURPLE, PINK ATMOSPHERIC GLOW ---
+        if (ambientGlowAlpha.value > 0f) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = ambientGlowAlpha.value * glowPulse }
+            ) {
+                val w = size.width
+                val h = size.height
 
-            // Pink Smoke Fog (Top Left)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFFFF007F).copy(alpha = 0.38f * smokePulse),
-                        Color(0xFF7928CA).copy(alpha = 0.16f * smokePulse),
-                        Color.Transparent
+                // Top-left neon pink atmospheric haze
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFFF007F).copy(alpha = 0.22f),
+                            Color(0xFF7928CA).copy(alpha = 0.10f),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.22f, h * 0.32f),
+                        radius = w * 0.65f
                     ),
-                    center = Offset(width * 0.25f, height * 0.35f),
-                    radius = width * 0.7f
-                ),
-                center = Offset(width * 0.25f, height * 0.35f),
-                radius = width * 0.7f
-            )
+                    center = Offset(w * 0.22f, h * 0.32f),
+                    radius = w * 0.65f
+                )
 
-            // Cyan / Blue Smoke Fog (Top Right)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFF00E5FF).copy(alpha = 0.38f * smokePulse),
-                        Color(0xFF0072FF).copy(alpha = 0.16f * smokePulse),
-                        Color.Transparent
+                // Center-right cyan/blue atmospheric haze
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF00E5FF).copy(alpha = 0.20f),
+                            Color(0xFF0051FF).copy(alpha = 0.08f),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.78f, h * 0.46f),
+                        radius = w * 0.65f
                     ),
-                    center = Offset(width * 0.75f, height * 0.45f),
-                    radius = width * 0.7f
-                ),
-                center = Offset(width * 0.75f, height * 0.45f),
-                radius = width * 0.7f
-            )
+                    center = Offset(w * 0.78f, h * 0.46f),
+                    radius = w * 0.65f
+                )
 
-            // Wet Floor Reflective Gradient at Bottom
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color(0xFF0B1021).copy(alpha = 0.85f),
-                        Color(0xFF060812)
+                // Center deep purple backing glow
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF8A00FF).copy(alpha = 0.24f),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.5f, h * 0.45f),
+                        radius = w * 0.55f
                     ),
-                    startY = height * 0.65f,
-                    endY = height
-                ),
-                topLeft = Offset(0f, height * 0.65f),
-                size = Size(width, height * 0.35f)
-            )
+                    center = Offset(w * 0.5f, h * 0.45f),
+                    radius = w * 0.55f
+                )
+            }
         }
 
-        // --- Floating Sparkle Particles ---
-        val particleTransition = rememberInfiniteTransition(label = "particles")
-        val particle1Y by particleTransition.animateFloat(
-            initialValue = 0f, targetValue = -40f,
-            animationSpec = infiniteRepeatable(tween(2000, easing = LinearEasing), RepeatMode.Reverse), label = "p1"
-        )
-        val particle2Y by particleTransition.animateFloat(
-            initialValue = 0f, targetValue = -60f,
-            animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing), RepeatMode.Reverse), label = "p2"
-        )
-
-        Box(
-            modifier = Modifier.fillMaxSize(),
+        // Safe area content container
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
             contentAlignment = Alignment.Center
         ) {
-            // Ambient Floating Light Dots
-            Box(
-                modifier = Modifier
-                    .offset(x = (-110).dp, y = (-120).dp + particle1Y.dp)
-                    .size(4.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFFF007F).copy(alpha = 0.8f * sloganAlpha.value))
-            )
-            Box(
-                modifier = Modifier
-                    .offset(x = 130.dp, y = (-90).dp + particle2Y.dp)
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF00E5FF).copy(alpha = 0.8f * sloganAlpha.value))
-            )
-            Box(
-                modifier = Modifier
-                    .offset(x = 80.dp, y = 140.dp + particle1Y.dp)
-                    .size(3.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFFFEA00).copy(alpha = 0.7f * sloganAlpha.value))
-            )
+            val logoSize = (maxWidth * 0.46f).coerceIn(160.dp, 210.dp)
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(horizontal = 24.dp)
             ) {
-                // --- 2. LOGO CONTAINER (HEADPHONES + EQUALIZER + 'W' SOUNDWAVE) ---
+                // --- 2. OFFICIAL WAVE RADIO LOGO WITH SOFT NEON GLOW ---
                 Box(
-                    modifier = Modifier.size(260.dp),
+                    modifier = Modifier.size(logoSize * 1.5f),
                     contentAlignment = Alignment.Center
                 ) {
-                    // --- EQUALIZER SPECTRUM BARS (BEHIND LOGO) ---
-                    if (equalizerAlpha.value > 0f) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .graphicsLayer(alpha = equalizerAlpha.value)
-                                .offset(y = (-10).dp)
-                        ) {
-                            val barHeights = listOf(0.35f, 0.55f, 0.75f, 0.95f, 0.65f, 0.85f, 1.0f, 0.85f, 0.65f, 0.95f, 0.75f, 0.55f, 0.35f)
-                            barHeights.forEachIndexed { index, baseFactor ->
-                                val barAnim by infiniteTransition.animateFloat(
-                                    initialValue = baseFactor * 0.4f,
-                                    targetValue = baseFactor,
-                                    animationSpec = infiniteRepeatable(
-                                        animation = tween(400 + (index % 4) * 150, easing = FastOutSlowInEasing),
-                                        repeatMode = RepeatMode.Reverse
-                                    ),
-                                    label = "bar_$index"
-                                )
-
-                                Box(
-                                    modifier = Modifier
-                                        .width(5.dp)
-                                        .height(70.dp * barAnim)
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(
-                                                    Color(0xFFFF007F),
-                                                    Color(0xFF7928CA),
-                                                    Color(0xFF00C6FF)
-                                                )
-                                            )
-                                        )
-                                )
-                            }
-                        }
-                    }
-
-                    // --- NEON 'W' SOUNDWAVE ICON ---
-                    Box(
-                        modifier = Modifier
-                            .size(160.dp)
-                            .graphicsLayer(
-                                alpha = wAlpha.value,
-                                scaleX = wScale.value,
-                                scaleY = wScale.value
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    // Soft neon glow around the logo
+                    if (logoGlowAlpha.value > 0f) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            val w = size.width
-                            val h = size.height
+                            val effGlow = logoGlowAlpha.value * glowPulse
+                            val glowRadius = size.width * 0.45f
 
-                            // Smooth Curved W Path
-                            val glowPath = Path().apply {
-                                moveTo(w * 0.15f, h * 0.38f)
-                                cubicTo(w * 0.22f, h * 0.80f, w * 0.32f, h * 0.82f, w * 0.40f, h * 0.48f)
-                                cubicTo(w * 0.48f, h * 0.22f, w * 0.52f, h * 0.22f, w * 0.60f, h * 0.48f)
-                                cubicTo(w * 0.68f, h * 0.82f, w * 0.78f, h * 0.80f, w * 0.85f, h * 0.38f)
-                            }
-
-                            // Outer Neon Glow Pass
-                            drawPath(
-                                path = glowPath,
-                                brush = Brush.horizontalGradient(
-                                    colors = listOf(Color(0xFFFF007F), Color(0xFF9000FF), Color(0xFF00E5FF))
-                                ),
-                                style = Stroke(width = 24.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                                alpha = 0.35f
-                            )
-
-                            // Sharp Core Neon Pass
-                            drawPath(
-                                path = glowPath,
-                                brush = Brush.horizontalGradient(
+                            // Purple / Pink atmospheric radial glow
+                            drawCircle(
+                                brush = Brush.radialGradient(
                                     colors = listOf(
-                                        Color(0xFFFF007F),
-                                        Color(0xFFD100D1),
-                                        Color(0xFF00C6FF),
-                                        Color(0xFF00E5FF)
-                                    )
-                                ),
-                                style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                        }
-                    }
-
-                    // --- DESCENDING NEON HEADPHONES ---
-                    Box(
-                        modifier = Modifier
-                            .size(230.dp)
-                            .graphicsLayer(
-                                alpha = headphonesAlpha.value,
-                                translationY = headphonesOffset.value
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val w = size.width
-                            val h = size.height
-
-                            // Headphone Headband Arch
-                            val headbandPath = Path().apply {
-                                moveTo(w * 0.22f, h * 0.52f)
-                                cubicTo(w * 0.22f, h * 0.18f, w * 0.78f, h * 0.18f, w * 0.78f, h * 0.52f)
-                            }
-
-                            // Headband Glow
-                            drawPath(
-                                path = headbandPath,
-                                brush = Brush.horizontalGradient(
-                                    colors = listOf(Color(0xFFFF007F), Color(0xFF7928CA), Color(0xFF00E5FF))
-                                ),
-                                style = Stroke(width = 14.dp.toPx(), cap = StrokeCap.Round),
-                                alpha = 0.3f
-                            )
-
-                            // Headband Main Arc
-                            drawPath(
-                                path = headbandPath,
-                                brush = Brush.horizontalGradient(
-                                    colors = listOf(Color(0xFFFF007F), Color(0xFF7928CA), Color(0xFF00E5FF))
-                                ),
-                                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                            )
-
-                            // Left Ear Pad Capsule
-                            drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(Color(0xFFFF007F), Color(0xFF5500AA))
-                                ),
-                                topLeft = Offset(w * 0.12f, h * 0.44f),
-                                size = Size(w * 0.11f, h * 0.26f),
-                                cornerRadius = CornerRadius(12.dp.toPx())
-                            )
-                            drawRoundRect(
-                                color = Color.White.copy(alpha = 0.8f),
-                                topLeft = Offset(w * 0.12f, h * 0.44f),
-                                size = Size(w * 0.11f, h * 0.26f),
-                                cornerRadius = CornerRadius(12.dp.toPx()),
-                                style = Stroke(width = 1.5.dp.toPx())
-                            )
-
-                            // Right Ear Pad Capsule
-                            drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(Color(0xFF0072FF), Color(0xFF00E5FF))
-                                ),
-                                topLeft = Offset(w * 0.77f, h * 0.44f),
-                                size = Size(w * 0.11f, h * 0.26f),
-                                cornerRadius = CornerRadius(12.dp.toPx())
-                            )
-                            drawRoundRect(
-                                color = Color.White.copy(alpha = 0.8f),
-                                topLeft = Offset(w * 0.77f, h * 0.44f),
-                                size = Size(w * 0.11f, h * 0.26f),
-                                cornerRadius = CornerRadius(12.dp.toPx()),
-                                style = Stroke(width = 1.5.dp.toPx())
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // --- 3. TYPOGRAPHY: "WAVE" WITH EXPANDING NEON SIDE LINES ---
-                Box(
-                    modifier = Modifier
-                        .graphicsLayer(
-                            alpha = waveTextAlpha.value,
-                            translationY = waveTextOffsetY.value
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        // Left Expanding Neon Accent Line
-                        Box(
-                            modifier = Modifier
-                                .width(sideLinesWidth.value.dp)
-                                .height(3.dp)
-                                .background(
-                                    brush = Brush.horizontalGradient(
-                                        colors = listOf(Color.Transparent, Color(0xFFFF007F))
-                                    )
-                                )
-                        )
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Text(
-                            text = "WAVE",
-                            fontSize = 42.sp,
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.SansSerif,
-                            letterSpacing = 4.sp,
-                            color = Color.White,
-                            modifier = Modifier.drawBehind {
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(Color(0xFF00E5FF).copy(alpha = 0.4f), Color.Transparent)
+                                        Color(0xFF9000FF).copy(alpha = 0.38f * effGlow),
+                                        Color(0xFFFF007F).copy(alpha = 0.22f * effGlow),
+                                        Color.Transparent
                                     ),
-                                    radius = size.width * 0.8f
-                                )
-                            }
-                        )
+                                    center = center,
+                                    radius = glowRadius
+                                ),
+                                center = center,
+                                radius = glowRadius
+                            )
 
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        // Right Expanding Neon Accent Line
-                        Box(
-                            modifier = Modifier
-                                .width(sideLinesWidth.value.dp)
-                                .height(3.dp)
-                                .background(
-                                    brush = Brush.horizontalGradient(
-                                        colors = listOf(Color(0xFF00E5FF), Color.Transparent)
-                                    )
-                                )
-                        )
+                            // Cyan rim glow
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        Color(0xFF00E5FF).copy(alpha = 0.25f * effGlow),
+                                        Color.Transparent
+                                    ),
+                                    center = center,
+                                    radius = glowRadius * 0.85f
+                                ),
+                                center = center,
+                                radius = glowRadius * 0.85f
+                            )
+                        }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // --- 4. SUBTITLE: "RADIO" GRADIENT TEXT ---
-                Box(
-                    modifier = Modifier.graphicsLayer(alpha = radioTextAlpha.value)
-                ) {
-                    Text(
-                        text = "R A D I O",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Black,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 6.sp,
+                    // Main Official Wave Radio Logo (Exact provided image, uncropped & undistorted)
+                    Image(
+                        painter = painterResource(id = com.example.R.drawable.ic_wave_app_logo),
+                        contentDescription = "Wave Radio Logo",
                         modifier = Modifier
-                            .graphicsLayer(alpha = 0.99f)
-                            .drawWithCache {
-                                val textGradient = Brush.horizontalGradient(
-                                    colors = listOf(Color(0xFFFF007F), Color(0xFF00E5FF))
-                                )
-                                onDrawWithContent {
-                                    drawContent()
-                                    drawRect(brush = textGradient, blendMode = BlendMode.SrcAtop)
+                            .size(logoSize)
+                            .graphicsLayer {
+                                val currentScale = if (logoScale.value >= 1f) {
+                                    breathingScale
+                                } else {
+                                    logoScale.value
                                 }
-                            }
+                                scaleX = currentScale
+                                scaleY = currentScale
+                                alpha = logoAlpha.value
+                            },
+                        contentScale = ContentScale.Fit
                     )
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(26.dp))
 
-                // --- 5. TAGLINE: "FEEL THE MUSIC. LIVE THE WAVE." ---
-                Box(
-                    modifier = Modifier.graphicsLayer(alpha = sloganAlpha.value)
+                // --- 3. TYPOGRAPHY: "WAVE RADIO" ---
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .graphicsLayer {
+                            alpha = titleAlpha.value
+                            translationY = titleOffsetY.value
+                        }
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(
-                            modifier = Modifier
-                                .width(180.dp)
-                                .height(1.dp)
-                                .background(
-                                    brush = Brush.horizontalGradient(
-                                        colors = listOf(Color.Transparent, Color(0x66FFFFFF), Color.Transparent)
-                                    )
-                                )
-                        )
+                    Text(
+                        text = "WAVE",
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.SansSerif,
+                        letterSpacing = 4.sp,
+                        color = Color.White
+                    )
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
 
-                        Text(
-                            text = "FEEL THE MUSIC. LIVE THE WAVE.",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 2.5.sp,
-                            color = Color(0xFF00E5FF),
-                            textAlign = TextAlign.Center
+                    val radioGradient = remember {
+                        Brush.horizontalGradient(
+                            listOf(
+                                Color(0xFFFF2A85), // Neon Pink
+                                Color(0xFF9D00FF), // Purple
+                                Color(0xFF00E5FF)  // Cyan
+                            )
                         )
                     }
+
+                    Text(
+                        text = "RADIO",
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.SansSerif,
+                        letterSpacing = 4.sp,
+                        style = TextStyle(brush = radioGradient)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // --- 4. TAGLINE: "FEEL THE MUSIC. LIVE THE WAVE." ---
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .graphicsLayer {
+                            alpha = taglineAlpha.value
+                            translationY = taglineOffsetY.value
+                        }
+                ) {
+                    // Subtle elegant hairline
+                    Box(
+                        modifier = Modifier
+                            .width(140.dp)
+                            .height(1.dp)
+                            .background(
+                                brush = Brush.horizontalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        Color(0xFF9000FF).copy(alpha = 0.5f),
+                                        Color(0xFF00E5FF).copy(alpha = 0.6f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "FEEL THE MUSIC. LIVE THE WAVE.",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.SansSerif,
+                        letterSpacing = 2.8.sp,
+                        color = Color(0xFF00E5FF).copy(alpha = 0.85f),
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }
@@ -699,7 +561,8 @@ val STATION_CATEGORIES_LIST = listOf(
 fun HomeScreen(
     viewModel: MainViewModel,
     onNavigateToPlayer: () -> Unit,
-    onNavigateToStations: () -> Unit
+    onNavigateToStations: () -> Unit,
+    onOpenWebsite: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
@@ -735,29 +598,79 @@ fun HomeScreen(
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_wave_logo),
+                            contentDescription = "Wave Radio Logo",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "WAVE RADIO",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        color = Color.White,
+                        letterSpacing = 1.5.sp
+                    )
+                }
+
+                // Colorful neon gradient website button on the right (Pink + Purple + Cyan)
+                val neonWebBorder = remember {
+                    Brush.sweepGradient(
+                        listOf(
+                            Color(0xFFFF2A85), // Neon Pink
+                            Color(0xFF8A2BE2), // Neon Purple
+                            Color(0xFF00F0FF), // Neon Cyan
+                            Color(0xFFFF2A85)  // Neon Pink
+                        )
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp)),
+                        .clip(CircleShape)
+                        .background(Color(0xFF140D24))
+                        .border(1.5.dp, neonWebBorder, CircleShape)
+                        .clickable(
+                            onClickLabel = "Open Wave Radio Website",
+                            onClick = onOpenWebsite
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_launcher_foreground),
-                        contentDescription = "Wave Radio Logo",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit
+                    // Soft inner glow behind the icon
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        Color(0x6600F0FF),
+                                        Color(0x33FF2A85),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Language,
+                        contentDescription = "Open Wave Radio Website",
+                        tint = Color(0xFF00F0FF),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "WAVE RADIO",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Black,
-                    color = Color.White,
-                    letterSpacing = 1.5.sp
-                )
             }
             Spacer(modifier = Modifier.height(20.dp))
         }
@@ -1181,6 +1094,78 @@ fun HomeScreen(
                     showPlayButton = false
                 )
                 Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            // 🌐 Listen on the Web Card
+            item {
+                Spacer(modifier = Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(CyberTheme.CardBackground)
+                        .border(1.dp, accentColor.copy(alpha = 0.25f), RoundedCornerShape(20.dp))
+                        .padding(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = 0.18f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Language,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Listen on the Web",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "You can also listen to our radio channels on our website.",
+                                fontSize = 12.sp,
+                                color = CyberTheme.TextMuted,
+                                lineHeight = 16.sp
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onOpenWebsite,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = accentColor,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Language,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Open Wave Radio Website",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3393,708 +3378,8 @@ fun getAvatarUrlForSeed(seed: String, size: Int = 128): String {
 }
 
 // ============================================================
-//  PROFILE SCREEN
+//  PROFILE SCREEN -> Implemented in ProfileScreen.kt
 // ============================================================
-@Composable
-fun ProfileScreen(
-    viewModel: MainViewModel
-) {
-    val context = LocalContext.current
-    val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
-    val userName by viewModel.userName.collectAsState()
-    val userAvatarSeed by viewModel.userAvatarSeed.collectAsState()
-    val favoriteStations by viewModel.favoriteStations.collectAsState(initial = emptyList())
-    val streakData by viewModel.streakData.collectAsState()
-
-    val displayName = if (userName.isBlank() || userName == "User") "Wave Radio User" else userName
-
-    var nameInput by remember(userName) { mutableStateOf(displayName) }
-    var selectedSeed by remember(userAvatarSeed) { mutableStateOf(userAvatarSeed) }
-    var showEditProfile by remember { mutableStateOf(false) }
-
-    // Playback preferences state
-    val autoPlayOnLaunch by viewModel.autoPlayOnLaunch.collectAsState()
-    var selectedQuality by remember { mutableStateOf("High Quality (320 kbps)") }
-    var selectedLanguage by remember { mutableStateOf("English (US)") }
-
-    val avatarOptions = ALL_AVATAR_OPTIONS
-
-    val currentAvatarOption = getAvatarOptionForSeed(selectedSeed)
-    
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components {
-                add(SvgDecoder.Factory())
-            }
-            .build()
-    }
-
-    val mainAvatarUrl = getAvatarUrlForSeed(selectedSeed, size = 256)
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(CyberTheme.AppBackground)
-            .statusBarsPadding()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 120.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
-    ) {
-        // Top Header
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "PROFILE",
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Black,
-                        color = Color.White,
-                        letterSpacing = 1.sp
-                    )
-                    Text(
-                        text = "Manage your preferences & account",
-                        fontSize = 12.sp,
-                        color = CyberTheme.TextMuted
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(accentColor.copy(alpha = 0.2f))
-                        .border(1.dp, accentColor, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = "VIP MEMBER",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Black,
-                        color = accentColor,
-                        letterSpacing = 0.8.sp
-                    )
-                }
-            }
-        }
-
-        // Profile Identity Card
-        item {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(CyberTheme.CardBackground)
-                    .border(1.dp, Color(0x18FFFFFF), RoundedCornerShape(24.dp))
-                    .padding(20.dp)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Avatar Box with Glow
-                    Box(
-                        modifier = Modifier
-                            .size(90.dp)
-                            .clip(CircleShape)
-                            .background(accentColor.copy(alpha = 0.15f))
-                            .border(2.dp, accentColor, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(mainAvatarUrl)
-                                .crossfade(true)
-                                .build(),
-                            imageLoader = imageLoader,
-                            contentDescription = "Avatar",
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Text(
-                        text = displayName,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-
-                    Text(
-                        text = "🎧 ${currentAvatarOption.name}",
-                        fontSize = 13.sp,
-                        color = accentColor,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Key Stats Bar
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0x15FFFFFF))
-                            .padding(vertical = 12.dp, horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(text = "🔥 Listening Streak", fontSize = 10.sp, color = CyberTheme.TextMuted, fontWeight = FontWeight.Bold)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(text = "${streakData.currentStreak} Days", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(24.dp)
-                                .background(Color(0x22FFFFFF))
-                        )
-
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(text = "📅 User Since", fontSize = 10.sp, color = CyberTheme.TextMuted, fontWeight = FontWeight.Bold)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(text = "July 2024", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(24.dp)
-                                .background(Color(0x22FFFFFF))
-                        )
-
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(text = "📻 Favorites", fontSize = 10.sp, color = CyberTheme.TextMuted, fontWeight = FontWeight.Bold)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(text = "${favoriteStations.size} Stations", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Edit Profile Toggle Button
-                    OutlinedButton(
-                        onClick = { showEditProfile = !showEditProfile },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
-                        modifier = Modifier.height(38.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (showEditProfile) Icons.Default.Check else Icons.Default.Edit,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                                tint = accentColor
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (showEditProfile) "Close Editor" else "Edit Profile Details",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    // Editable Fields
-                    AnimatedVisibility(visible = showEditProfile) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = nameInput,
-                                onValueChange = { nameInput = it },
-                                label = { Text("Display Name", color = CyberTheme.TextMuted, fontSize = 12.sp) },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = accentColor,
-                                    unfocusedBorderColor = Color(0x22FFFFFF),
-                                    focusedLabelColor = accentColor,
-                                    unfocusedLabelColor = CyberTheme.TextMuted,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            Text(
-                                text = "Choose Avatar (${avatarOptions.size} Options):",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CyberTheme.TextMuted
-                            )
-
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(3),
-                                modifier = Modifier.height(230.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                itemsIndexed(avatarOptions) { _, item ->
-                                    val isSelected = item == currentAvatarOption
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(if (isSelected) accentColor.copy(alpha = 0.2f) else Color(0x11FFFFFF))
-                                            .border(
-                                                width = if (isSelected) 1.5.dp else 0.5.dp,
-                                                color = if (isSelected) accentColor else Color(0x15FFFFFF),
-                                                shape = RoundedCornerShape(12.dp)
-                                            )
-                                            .clickable { selectedSeed = item.seed }
-                                            .padding(vertical = 8.dp, horizontal = 4.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(42.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isSelected) accentColor.copy(alpha = 0.3f) else Color(0x15FFFFFF)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            AsyncImage(
-                                                model = ImageRequest.Builder(context)
-                                                    .data("https://api.dicebear.com/7.x/${item.style}/png?seed=${item.seed}&size=128&backgroundColor=transparent")
-                                                    .crossfade(true)
-                                                    .build(),
-                                                imageLoader = imageLoader,
-                                                contentDescription = item.name,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = "${item.id} • ${item.name}",
-                                            fontSize = 9.sp,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isSelected) Color.White else CyberTheme.TextMuted,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-
-                            Button(
-                                onClick = {
-                                    viewModel.updateProfile(nameInput.ifBlank { "Wave Radio User" }, selectedSeed)
-                                    showEditProfile = false
-                                    Toast.makeText(context, "Profile updated successfully!", Toast.LENGTH_SHORT).show()
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(42.dp)
-                            ) {
-                                Text(text = "Save Profile", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ⚙️ Playback Settings Card
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(CyberTheme.CardBackground)
-                    .border(1.dp, Color(0x10FFFFFF), RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "⚙️ Playback Settings",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                // Auto Play Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "Auto-Play on Launch", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                        Text(text = "Resume last played radio station automatically", fontSize = 11.sp, color = CyberTheme.TextMuted)
-                    }
-                    Switch(
-                        checked = autoPlayOnLaunch,
-                        onCheckedChange = { viewModel.setAutoPlayOnLaunch(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = accentColor
-                        )
-                    )
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                // Quality Selector
-                Column {
-                    Text(text = "Audio Stream Quality", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val qualities = listOf("Standard (128 kbps)", "High Quality (320 kbps)", "Ultra HD (FLAC)")
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        qualities.forEach { q ->
-                            val isSel = selectedQuality == q
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isSel) accentColor.copy(alpha = 0.25f) else Color(0x10FFFFFF))
-                                    .border(1.dp, if (isSel) accentColor else Color.Transparent, RoundedCornerShape(10.dp))
-                                    .clickable { selectedQuality = q }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = q.split(" ")[0],
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSel) Color.White else CyberTheme.TextMuted
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 🎨 Appearance & Aura Glass Styles
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(CyberTheme.CardBackground)
-                    .border(1.dp, Color(0x10FFFFFF), RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Palette,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "🎨 Appearance & Themes",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                Text(text = "Visual Accent Colors", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = CyberTheme.TextMuted)
-
-                val themes = listOf(
-                    "pink" to CyberTheme.AccentPink,
-                    "cyan" to CyberTheme.AccentCyan,
-                    "green" to CyberTheme.AccentGreen,
-                    "purple" to CyberTheme.AccentPurple,
-                    "orange" to CyberTheme.AccentOrange,
-                    "gold" to CyberTheme.AccentGold
-                )
-                val activeTheme by viewModel.accentColorId.collectAsState()
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    themes.forEach { (id, color) ->
-                        val isSelected = activeTheme == id
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(color)
-                                .border(
-                                    width = if (isSelected) 3.dp else 0.dp,
-                                    color = if (isSelected) Color.White else Color.Transparent,
-                                    shape = CircleShape
-                                )
-                                .clickable { viewModel.setAccentColor(id) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (isSelected) {
-                                Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Text(text = "Aura Glass Styles", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = CyberTheme.TextMuted)
-                val activeGlass by viewModel.glassStyle.collectAsState()
-                val glassOptions = listOf("off", "classic", "frosted", "neon", "abyss", "holo", "cyber", "ghost", "crimson", "matrix")
-
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    itemsIndexed(glassOptions) { _, mode ->
-                        val isSel = activeGlass == mode
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSel) accentColor else Color(0x11FFFFFF))
-                                .clickable { viewModel.setGlassStyle(mode) }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = mode.uppercase(),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isSel) Color.White else CyberTheme.TextMuted
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 🌙 Theme & Language Card
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(CyberTheme.CardBackground)
-                    .border(1.dp, Color(0x10FFFFFF), RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Language,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "🌙 Theme & Preferences",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = "App Theme Mode", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0x22FFFFFF))
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text(text = "Dark Cyber Canvas", fontSize = 11.sp, color = accentColor, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                // App Font Size Option (In-App Only)
-                val currentFontSizeOption by viewModel.fontSizeOption.collectAsState()
-                val fontSizeOptions = listOf("Small", "Medium", "Large")
-
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(text = "🔤 App Font Size", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(text = currentFontSizeOption, fontSize = 11.sp, color = accentColor, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        fontSizeOptions.forEach { option ->
-                            val isSel = currentFontSizeOption == option
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isSel) accentColor.copy(alpha = 0.25f) else Color(0x10FFFFFF))
-                                    .border(1.dp, if (isSel) accentColor else Color.Transparent, RoundedCornerShape(10.dp))
-                                    .clickable { viewModel.setFontSizeOption(option) }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = option,
-                                    fontSize = when (option) {
-                                        "Small" -> 10.sp
-                                        "Medium" -> 12.sp
-                                        else -> 14.sp
-                                    },
-                                    color = if (isSel) Color.White else CyberTheme.TextMuted,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(text = "🌍 Language", fontSize = 13.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-                    val languages = listOf("English (US)", "Español", "Deutsch")
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        languages.forEach { lang ->
-                            val isSel = selectedLanguage == lang
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSel) accentColor.copy(alpha = 0.25f) else Color(0x10FFFFFF))
-                                    .border(1.dp, if (isSel) accentColor else Color.Transparent, RoundedCornerShape(8.dp))
-                                    .clickable { selectedLanguage = lang }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = lang.split(" ")[0],
-                                    fontSize = 11.sp,
-                                    color = if (isSel) Color.White else CyberTheme.TextMuted,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 📤 Share & Info Card
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(CyberTheme.CardBackground)
-                    .border(1.dp, Color(0x10FFFFFF), RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Share Wave Radio
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable {
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "Wave Radio")
-                                putExtra(Intent.EXTRA_TEXT, "Listen to live global radio stations on Wave Radio!")
-                            }
-                            context.startActivity(Intent.createChooser(shareIntent, "Share Wave Radio via"))
-                        }
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Share, contentDescription = "Share", tint = accentColor, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(text = "📤 Share Wave Radio", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                    }
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = CyberTheme.TextMuted, modifier = Modifier.size(14.dp).rotate(180f))
-                }
-
-                HorizontalDivider(color = Color(0x10FFFFFF))
-
-                // Rate Wave Radio
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable {
-                            Toast.makeText(context, "Thank you for supporting Wave Radio! ⭐⭐⭐⭐⭐", Toast.LENGTH_SHORT).show()
-                        }
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Star, contentDescription = "Rate", tint = Color(0xFFFFD700), modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(text = "⭐ Rate Wave Radio", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                    }
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = CyberTheme.TextMuted, modifier = Modifier.size(14.dp).rotate(180f))
-                }
-            }
-        }
-
-        // Version Footer
-        item {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = "Wave Radio v2.0.0",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = CyberTheme.TextMuted
-                )
-                Text(
-                    text = "Build 2026.7 • Cyber Audio Engine",
-                    fontSize = 10.sp,
-                    color = CyberTheme.TextMuted.copy(alpha = 0.6f),
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            }
-        }
-    }
-}
 
 // ============================================================
 //  DYNAMIC STATION ACCENT COLOR RESOLVER

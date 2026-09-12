@@ -73,7 +73,13 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides customDensity) {
                 MyApplicationTheme(darkTheme = true, dynamicColor = false) {
-                    MainAppScreen(viewModel)
+                    var showSplash by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        MainAppScreen(viewModel)
+                        if (showSplash) {
+                            SplashScreen(onNavigateToMain = { showSplash = false })
+                        }
+                    }
                 }
             }
         }
@@ -119,12 +125,29 @@ fun MainAppScreen(viewModel: MainViewModel) {
     val userAvatarSeed by viewModel.userAvatarSeed.collectAsState()
 
     var viewStyle by remember { mutableStateOf("list") } // "list" or "grid" for stations screen
+    var showWebsiteChooser by remember { mutableStateOf(false) }
+    val websiteOpenMode by viewModel.websiteOpenMode.collectAsState()
+
+    val handleOpenWebsite: () -> Unit = {
+        when (websiteOpenMode) {
+            WebsiteOpenMode.IN_APP -> {
+                navController.navigate("website")
+            }
+            WebsiteOpenMode.CHROME -> {
+                WebsiteLauncher.openInChrome(context)
+            }
+            WebsiteOpenMode.ASK_EVERY_TIME -> {
+                showWebsiteChooser = true
+            }
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = CyberTheme.AppBackground,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
+            if (currentRoute != "website") {
             val infiniteTransition = rememberInfiniteTransition(label = "player_gradient")
             val gradientOffset by infiniteTransition.animateFloat(
                 initialValue = 0f,
@@ -253,6 +276,7 @@ fun MainAppScreen(viewModel: MainViewModel) {
                     }
                 }
             }
+            }
         }
     ) { innerPadding ->
         Box(
@@ -270,7 +294,8 @@ fun MainAppScreen(viewModel: MainViewModel) {
                     HomeScreen(
                         viewModel = viewModel,
                         onNavigateToPlayer = { navigateToTab("player") },
-                        onNavigateToStations = { navigateToTab("stations") }
+                        onNavigateToStations = { navigateToTab("stations") },
+                        onOpenWebsite = handleOpenWebsite
                     )
                 }
                 composable("stations") {
@@ -288,7 +313,10 @@ fun MainAppScreen(viewModel: MainViewModel) {
                     )
                 }
                 composable("profile") {
-                    ProfileScreen(viewModel = viewModel)
+                    ProfileScreen(
+                        viewModel = viewModel,
+                        onOpenWebsite = handleOpenWebsite
+                    )
                 }
                 composable("player") {
                     PlayerScreen(
@@ -297,11 +325,18 @@ fun MainAppScreen(viewModel: MainViewModel) {
                         onNavigateToStations = { navigateToTab("stations") }
                     )
                 }
+                composable("website") {
+                    WebsiteScreen(
+                        url = WAVE_RADIO_WEBSITE_URL,
+                        onBackToApp = { navController.popBackStack() },
+                        accentColor = accentColor
+                    )
+                }
             }
 
             // Floating Mini Player overlay
-            // Shown on all views except home and full player
-            if (currentRoute != "player" && currentRoute != "home" && currentStation != null) {
+            // Shown on all views except home, full player, and website
+            if (currentRoute != "player" && currentRoute != "home" && currentRoute != "website" && currentStation != null) {
                 val station = currentStation!!
                 val bottomOffset = innerPadding.calculateBottomPadding()
 
@@ -387,6 +422,26 @@ fun MainAppScreen(viewModel: MainViewModel) {
                     message = streakCelebration!!.message,
                     onDismiss = { viewModel.dismissStreakCelebration() },
                     onSimulateAnother = { viewModel.simulate10MinListening() },
+                    accentColor = accentColor
+                )
+            }
+
+            // Wave Radio Website Chooser Dialog
+            if (showWebsiteChooser) {
+                OpenWebsiteChooserDialog(
+                    onDismiss = { showWebsiteChooser = false },
+                    onChooseInApp = {
+                        showWebsiteChooser = false
+                        navController.navigate("website")
+                    },
+                    onChooseChrome = {
+                        showWebsiteChooser = false
+                        WebsiteLauncher.openInChrome(context)
+                    },
+                    onChooseOther = {
+                        showWebsiteChooser = false
+                        WebsiteLauncher.openInChooser(context)
+                    },
                     accentColor = accentColor
                 )
             }

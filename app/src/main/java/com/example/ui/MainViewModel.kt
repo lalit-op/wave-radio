@@ -25,6 +25,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.example.R
 import com.example.data.Station
 import com.example.data.StationRepository
 import com.example.playback.PlaybackMode
@@ -297,7 +298,6 @@ class MainViewModel(
 
     init {
         setupMediaController()
-        initPhysicalAudioEffects()
         registerAudioRouteListener()
         refreshAudioDevices(context)
         startListeningTimer()
@@ -338,42 +338,26 @@ class MainViewModel(
                 addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             }
-            context.registerReceiver(object : BroadcastReceiver() {
-                override fun onReceive(c: Context?, intent: Intent?) {
-                    refreshAudioDevices(context)
-                }
-            }, filter)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(object : BroadcastReceiver() {
+                    override fun onReceive(c: Context?, intent: Intent?) {
+                        refreshAudioDevices(context)
+                    }
+                }, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.registerReceiver(object : BroadcastReceiver() {
+                    override fun onReceive(c: Context?, intent: Intent?) {
+                        refreshAudioDevices(context)
+                    }
+                }, filter)
+            }
         } catch (e: Exception) {
             Log.e("MainViewModel", "Register Receiver error: ${e.message}")
         }
     }
 
     private fun initPhysicalAudioEffects() {
-        if (!audioFxSupported) return
-        try {
-            if (physicalEq == null) {
-                physicalEq = Equalizer(0, 0).apply {
-                    enabled = _eqEnabled.value
-                }
-            }
-            if (physicalBassBoost == null) {
-                physicalBassBoost = BassBoost(0, 0).apply {
-                    enabled = _eqEnabled.value
-                }
-            }
-            applyEqualizerToPhysical()
-        } catch (t: Throwable) {
-            audioFxSupported = false
-            try {
-                physicalEq?.release()
-            } catch (_: Throwable) {}
-            try {
-                physicalBassBoost?.release()
-            } catch (_: Throwable) {}
-            physicalEq = null
-            physicalBassBoost = null
-            Log.w("MainViewModel", "Physical AudioFX unavailable on this system/device: ${t.message}")
-        }
+        // Effects are safely bound to active audio playback sessions in PlaybackService
     }
 
     private fun setupMediaController() {
@@ -468,12 +452,13 @@ class MainViewModel(
 
             mediaController?.let { controller ->
                 val list = if (stations.value.isNotEmpty()) stations.value else filteredStations.value
+                val defaultLogoUri = android.net.Uri.parse("android.resource://${context.packageName}/${R.drawable.ic_notification_app_logo}")
                 if (list.isNotEmpty() && list.any { it.id == station.id }) {
                     val mediaItems = list.map { s ->
-                        val artUri = if (s.logo.isNotBlank()) {
+                        val stationLogoUri = if (s.logo.isNotBlank()) {
                             android.net.Uri.parse(s.logo)
                         } else {
-                            android.net.Uri.parse("https://lalit-op.github.io/harshu/radio/logo.png")
+                            defaultLogoUri
                         }
                         val subtitleText = if (s.category.isNotBlank()) s.category else "Live Radio"
                         val artistText = if (s.slogan.isNotBlank()) s.slogan else "$subtitleText • Wave Radio"
@@ -482,7 +467,7 @@ class MainViewModel(
                             .setArtist(artistText)
                             .setSubtitle(subtitleText)
                             .setAlbumTitle("Wave Radio Live")
-                            .setArtworkUri(artUri)
+                            .setArtworkUri(stationLogoUri)
 
                         MediaItem.Builder()
                             .setMediaId(s.id.toString())
@@ -493,10 +478,10 @@ class MainViewModel(
                     val targetIndex = list.indexOfFirst { it.id == station.id }.coerceAtLeast(0)
                     controller.setMediaItems(mediaItems, targetIndex, 0L)
                 } else {
-                    val artUri = if (station.logo.isNotBlank()) {
+                    val stationLogoUri = if (station.logo.isNotBlank()) {
                         android.net.Uri.parse(station.logo)
                     } else {
-                        android.net.Uri.parse("https://lalit-op.github.io/harshu/radio/logo.png")
+                        defaultLogoUri
                     }
                     val subtitleText = if (station.category.isNotBlank()) station.category else "Live Radio"
                     val artistText = if (station.slogan.isNotBlank()) station.slogan else "$subtitleText • Wave Radio"
@@ -505,7 +490,7 @@ class MainViewModel(
                         .setArtist(artistText)
                         .setSubtitle(subtitleText)
                         .setAlbumTitle("Wave Radio Live")
-                        .setArtworkUri(artUri)
+                        .setArtworkUri(stationLogoUri)
 
                     val singleItem = MediaItem.Builder()
                         .setMediaId(station.id.toString())
@@ -807,54 +792,17 @@ class MainViewModel(
     }
 
     private fun applyEqualizerToPhysical() {
-        if (!audioFxSupported) return
-        try {
-            if (physicalEq == null) {
-                initPhysicalAudioEffects()
-            }
-
-            physicalEq?.let { eq ->
-                val isEqActive = _eqEnabled.value
-                eq.enabled = isEqActive
-                if (isEqActive && eq.numberOfBands > 0) {
-                    val numBands = eq.numberOfBands.toInt()
-                    val minLevel = eq.bandLevelRange[0] // e.g. -1500 millibels
-                    val maxLevel = eq.bandLevelRange[1] // e.g. +1500 millibels
-                    val bands = _eqBands.value
-
-                    for (i in 0 until numBands) {
-                        val bandVal = if (i < bands.size) bands[i] else 50
-                        val millibels = minLevel + ((bandVal / 100f) * (maxLevel - minLevel)).toInt()
-                        val targetLevel = millibels.coerceIn(minLevel.toInt(), maxLevel.toInt()).toShort()
-                        eq.setBandLevel(i.toShort(), targetLevel)
-                    }
-                }
-            }
-
-            physicalBassBoost?.let { bass ->
-                val isEqActive = _eqEnabled.value
-                bass.enabled = isEqActive
-                if (isEqActive) {
-                    val subBassKnob = _eqKnobs.value.getOrElse(2) { 50 }
-                    val strength = ((subBassKnob / 100f) * 1000).toInt().coerceIn(0, 1000).toShort()
-                    if (bass.strengthSupported) {
-                        bass.setStrength(strength)
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            audioFxSupported = false
-            Log.d("MainViewModel", "applyEqualizerToPhysical unavailable: ${t.message}")
-        }
+        // UI states and SharedPreferences are updated and observed by the UI.
+        // Physical effects are bound to actual active ExoPlayer audio sessions in PlaybackService.
     }
 
     override fun onCleared() {
         try {
             physicalEq?.release()
             physicalBassBoost?.release()
-        } catch (e: Exception) {
-            Log.d("MainViewModel", "Release AudioFX error: ${e.message}")
-        }
+        } catch (_: Exception) {}
+        physicalEq = null
+        physicalBassBoost = null
         mediaController?.release()
         super.onCleared()
     }

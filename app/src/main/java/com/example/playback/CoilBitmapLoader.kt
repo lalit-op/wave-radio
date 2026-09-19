@@ -41,29 +41,62 @@ class CoilBitmapLoader(private val context: Context) : BitmapLoader {
         }
     }
 
-    private fun decodeWaveLogoFallback(): Bitmap? {
+    private fun decodeFallback(): Bitmap? {
         return try {
             val options = BitmapFactory.Options().apply {
-                inSampleSize = 4 // Downsample from 1024x1024 to 256x256 ideal for notifications
+                inSampleSize = 2 // Downsample from 1024x1024 to 512x512 crisp notification artwork
             }
-            BitmapFactory.decodeResource(context.resources, R.drawable.ic_wave_app_logo, options)
-                ?: BitmapFactory.decodeResource(context.resources, R.drawable.ic_wave_logo, options)
+            BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_app_logo, options)
+                ?: BitmapFactory.decodeResource(context.resources, R.drawable.wave_radio_logo, options)
+                ?: BitmapFactory.decodeResource(context.resources, R.drawable.ic_wave_app_logo, options)
         } catch (e: Throwable) {
             null
         }
     }
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
-        val logo = decodeWaveLogoFallback()
-        return if (logo != null) {
-            Futures.immediateFuture(logo)
-        } else {
-            Futures.immediateFailedFuture(IOException("Wave logo not available"))
-        }
+        val future = SettableFuture.create<Bitmap>()
+        val request = ImageRequest.Builder(context)
+            .data(uri)
+            .allowHardware(false) // Media notification bitmaps MUST NOT be hardware bitmaps
+            .size(512, 512)
+            .target(
+                onSuccess = { drawable ->
+                    try {
+                        val bitmap = (drawable as? BitmapDrawable)?.bitmap
+                            ?: drawable.toBitmap(512, 512, Bitmap.Config.ARGB_8888)
+                        future.set(bitmap)
+                    } catch (e: Throwable) {
+                        val fallback = decodeFallback()
+                        if (fallback != null) {
+                            future.set(fallback)
+                        } else {
+                            future.setException(e)
+                        }
+                    }
+                },
+                onError = {
+                    val fallback = decodeFallback()
+                    if (fallback != null) {
+                        future.set(fallback)
+                    } else {
+                        future.setException(IOException("Failed to load channel artwork for $uri"))
+                    }
+                }
+            )
+            .build()
+        Coil.imageLoader(context).enqueue(request)
+        return future
     }
 
     override fun loadBitmapFromMetadata(metadata: MediaMetadata): ListenableFuture<Bitmap>? {
-        val logo = decodeWaveLogoFallback()
-        return if (logo != null) Futures.immediateFuture(logo) else null
+        metadata.artworkData?.let { data ->
+            return decodeBitmap(data)
+        }
+        metadata.artworkUri?.let { uri ->
+            return loadBitmap(uri)
+        }
+        val fallback = decodeFallback()
+        return if (fallback != null) Futures.immediateFuture(fallback) else null
     }
 }

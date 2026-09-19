@@ -36,6 +36,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,14 +47,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.playback.WebPlaybackManager
 import com.example.ui.theme.CyberTheme
 
 // Centralized Wave Radio Website URL
@@ -74,14 +78,14 @@ const val WAVE_RADIO_WEBSITE_URL = "https://lalit-op.github.io/harshu/radio/"
  * Modes for opening the Wave Radio website.
  */
 enum class WebsiteOpenMode(val title: String, val subtitle: String) {
-    IN_APP("In Wave Radio", "Open with built-in embedded player"),
     CHROME("In Chrome", "Open directly in Google Chrome browser"),
-    ASK_EVERY_TIME("Ask every time", "Prompt where to open each time");
+    OTHER_BROWSER("Other Browser", "Choose any browser installed on your device"),
+    ASK_EVERY_TIME("Ask every time", "Prompt before opening external browser");
 
     companion object {
         fun fromKey(key: String?): WebsiteOpenMode {
             return entries.firstOrNull { it.name.equals(key, ignoreCase = true) || it.title.equals(key, ignoreCase = true) }
-                ?: ASK_EVERY_TIME
+                ?: CHROME
         }
     }
 }
@@ -100,14 +104,7 @@ object WebsiteLauncher {
             context.startActivity(chromeIntent)
         } catch (e: Exception) {
             // Chrome not installed, gracefully fall back to user's default browser
-            try {
-                val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(fallbackIntent)
-            } catch (e2: Exception) {
-                Toast.makeText(context, "No web browser found to open link.", Toast.LENGTH_SHORT).show()
-            }
+            openInChooser(context, url)
         }
     }
 
@@ -123,6 +120,10 @@ object WebsiteLauncher {
             Toast.makeText(context, "No web browser found to open link.", Toast.LENGTH_SHORT).show()
         }
     }
+
+    fun openInBrowser(context: Context, url: String = WAVE_RADIO_WEBSITE_URL) {
+        openInChrome(context, url)
+    }
 }
 
 /**
@@ -131,7 +132,6 @@ object WebsiteLauncher {
 @Composable
 fun OpenWebsiteChooserDialog(
     onDismiss: () -> Unit,
-    onChooseInApp: () -> Unit,
     onChooseChrome: () -> Unit,
     onChooseOther: () -> Unit,
     accentColor: Color
@@ -188,16 +188,7 @@ fun OpenWebsiteChooserDialog(
 
                 HorizontalDivider(color = Color(0x15FFFFFF))
 
-                // Option 1: 🌐 In Wave Radio
-                ChooserOptionRow(
-                    icon = "🌐",
-                    title = "In Wave Radio",
-                    subtitle = "Open with built-in embedded player",
-                    accentColor = accentColor,
-                    onClick = onChooseInApp
-                )
-
-                // Option 2: 🌍 In Chrome
+                // Option 1: 🌍 In Chrome
                 ChooserOptionRow(
                     icon = "🌍",
                     title = "In Chrome",
@@ -206,9 +197,9 @@ fun OpenWebsiteChooserDialog(
                     onClick = onChooseChrome
                 )
 
-                // Option 3: ⚙️ Choose another browser
+                // Option 2: 🌐 Choose another browser
                 ChooserOptionRow(
-                    icon = "⚙️",
+                    icon = "🌐",
                     title = "Choose another browser",
                     subtitle = "Open with system app chooser",
                     accentColor = accentColor,
@@ -271,15 +262,15 @@ fun WebsiteScreen(
     accentColor: Color
 ) {
     val context = LocalContext.current
-    var webView: WebView? by remember { mutableStateOf(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var progress by remember { mutableFloatStateOf(0f) }
-    var hasError by remember { mutableStateOf(false) }
+    val webView = remember { WebPlaybackManager.getOrCreateWebView(context) }
+    val isLoading by WebPlaybackManager.isLoading.collectAsState()
+    val progress by WebPlaybackManager.loadProgress.collectAsState()
+    val hasError by WebPlaybackManager.hasError.collectAsState()
 
     // Intercept back navigation: navigate WebView history first, then close screen
     BackHandler {
-        if (webView?.canGoBack() == true) {
-            webView?.goBack()
+        if (webView.canGoBack()) {
+            webView.goBack()
         } else {
             onBackToApp()
         }
@@ -287,9 +278,9 @@ fun WebsiteScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            webView?.stopLoading()
-            webView?.destroy()
-            webView = null
+            // Detach from Compose parent hierarchy, but do NOT destroy the WebView!
+            // This ensures background web audio playback remains alive uninterrupted.
+            (webView.parent as? ViewGroup)?.removeView(webView)
         }
     }
 
@@ -313,8 +304,8 @@ fun WebsiteScreen(
             ) {
                 IconButton(
                     onClick = {
-                        if (webView?.canGoBack() == true) {
-                            webView?.goBack()
+                        if (webView.canGoBack()) {
+                            webView.goBack()
                         } else {
                             onBackToApp()
                         }
@@ -353,8 +344,7 @@ fun WebsiteScreen(
                 // Refresh action
                 IconButton(
                     onClick = {
-                        hasError = false
-                        webView?.reload()
+                        WebPlaybackManager.reload()
                     },
                     modifier = Modifier.size(36.dp)
                 ) {
@@ -368,7 +358,7 @@ fun WebsiteScreen(
                 // Open in Chrome / External browser action
                 IconButton(
                     onClick = {
-                        WebsiteLauncher.openInChrome(context, webView?.url ?: url)
+                        WebsiteLauncher.openInChrome(context, webView.url ?: url)
                     },
                     modifier = Modifier.size(36.dp)
                 ) {
@@ -416,79 +406,16 @@ fun WebsiteScreen(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        setBackgroundColor(android.graphics.Color.parseColor("#0B0D1B"))
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            databaseEnabled = true
-                            loadWithOverviewMode = true
-                            useWideViewPort = true
-                            setSupportZoom(true)
-                            builtInZoomControls = true
-                            displayZoomControls = false
-                            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            mediaPlaybackRequiresUserGesture = false
-                            cacheMode = WebSettings.LOAD_DEFAULT
-                        }
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                progress = newProgress / 100f
-                                if (newProgress >= 100) {
-                                    isLoading = false
-                                }
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
-                                isLoading = true
-                                hasError = false
-                            }
-
-                            override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                                isLoading = false
-                            }
-
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                if (request?.isForMainFrame == true) {
-                                    hasError = true
-                                    isLoading = false
-                                }
-                            }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val reqUri = request?.url ?: return false
-                                val scheme = reqUri.scheme ?: return false
-                                if (scheme == "http" || scheme == "https") {
-                                    return false // Load in this WebView
-                                }
-                                // Handle external intent schemes safely
-                                try {
-                                    val intent = Intent(Intent.ACTION_VIEW, reqUri)
-                                    ctx.startActivity(intent)
-                                } catch (e: Exception) {
-                                    // ignore unhandled schemes
-                                }
-                                return true
-                            }
-                        }
-
-                        loadUrl(url)
-                        webView = this
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    if (webView.url == null) {
+                        webView.loadUrl(url)
+                    } else {
+                        WebPlaybackManager.injectBridgeScript(webView)
                     }
+                    webView
+                },
+                update = { wv ->
+                    WebPlaybackManager.injectBridgeScript(wv)
                 }
             )
 
@@ -536,9 +463,7 @@ fun WebsiteScreen(
                         Spacer(modifier = Modifier.height(20.dp))
                         Button(
                             onClick = {
-                                hasError = false
-                                isLoading = true
-                                webView?.loadUrl(url)
+                                WebPlaybackManager.reload()
                             },
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(

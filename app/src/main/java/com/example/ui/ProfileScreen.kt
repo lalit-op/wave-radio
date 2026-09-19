@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Language
@@ -31,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -50,14 +52,15 @@ import com.example.ui.theme.CyberTheme
 @Composable
 fun ProfileScreen(
     viewModel: MainViewModel,
-    onOpenWebsite: () -> Unit = {}
+    onOpenWebsite: () -> Unit = {},
+    onNavigateToSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
     val userName by viewModel.userName.collectAsState()
     val userAvatarSeed by viewModel.userAvatarSeed.collectAsState()
     val favoriteStations by viewModel.favoriteStations.collectAsState(initial = emptyList())
-    val streakData by viewModel.streakData.collectAsState()
+    val allStations by viewModel.stations.collectAsState()
 
     val displayName = if (userName.isBlank() || userName == "User") "Wave Radio User" else userName
 
@@ -114,20 +117,77 @@ fun ProfileScreen(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(accentColor.copy(alpha = 0.15f))
-                        .border(1.dp, accentColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "VIP MEMBER",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = accentColor,
-                        letterSpacing = 0.8.sp
-                    )
+                    // Redesigned Cyber Settings Button
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        Color(0xFF1E1430),
+                                        Color(0xFF140D24)
+                                    )
+                                )
+                            )
+                            .border(
+                                1.dp,
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        accentColor.copy(alpha = 0.65f),
+                                        Color(0xFF00F0FF).copy(alpha = 0.4f)
+                                    )
+                                ),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable(
+                                onClick = onNavigateToSettings,
+                                onClickLabel = "Open App Settings"
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Settings",
+                                tint = accentColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "SETTINGS",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White,
+                                letterSpacing = 0.8.sp
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(accentColor.copy(alpha = 0.12f))
+                            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "VIP",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = accentColor,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
                 }
             }
         }
@@ -219,14 +279,14 @@ fun ProfileScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "🔥 Listening Streak",
+                            text = "📻 Live Stations",
                             fontSize = 10.sp,
                             color = CyberTheme.TextMuted,
                             fontWeight = FontWeight.Medium
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "${streakData.currentStreak} Days",
+                            text = "${allStations.size} Live",
                             fontSize = 13.sp,
                             color = Color.White,
                             fontWeight = FontWeight.Bold
@@ -402,6 +462,126 @@ fun ProfileScreen(
                         ) {
                             Text(text = "Save Profile", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
+                    }
+                }
+            }
+        }
+
+        // App Settings Card
+        item {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xFF1B1228),
+                                Color(0xFF110A1C)
+                            )
+                        )
+                    )
+                    .border(
+                        1.2.dp,
+                        Brush.horizontalGradient(
+                            listOf(
+                                accentColor.copy(alpha = 0.75f),
+                                Color(0xFF00F0FF).copy(alpha = 0.35f),
+                                accentColor.copy(alpha = 0.2f)
+                            )
+                        ),
+                        RoundedCornerShape(20.dp)
+                    )
+                    .clickable(
+                        onClick = onNavigateToSettings,
+                        onClickLabel = "Open App Settings"
+                    )
+                    .padding(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Left glowing icon container
+                    Box(
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        accentColor.copy(alpha = 0.30f),
+                                        Color(0xFF190F2A)
+                                    )
+                                )
+                            )
+                            .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(15.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Settings & Controls",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(accentColor.copy(alpha = 0.18f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "PREFERENCES",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accentColor,
+                                    letterSpacing = 0.6.sp
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Theme color, sound fx, language, website & streaming",
+                            fontSize = 12.sp,
+                            color = CyberTheme.TextMuted,
+                            lineHeight = 16.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    // Right arrow action pill
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.15f))
+                            .border(1.dp, accentColor.copy(alpha = 0.4f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Open Settings",
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
@@ -882,8 +1062,8 @@ fun ProfileScreen(
                 )
 
                 val websiteOptions = listOf(
-                    WebsiteOpenMode.IN_APP to "In Wave Radio",
                     WebsiteOpenMode.CHROME to "In Chrome",
+                    WebsiteOpenMode.OTHER_BROWSER to "Other Browser",
                     WebsiteOpenMode.ASK_EVERY_TIME to "Ask every time"
                 )
 

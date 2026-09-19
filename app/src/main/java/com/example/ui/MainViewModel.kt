@@ -27,7 +27,10 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.example.data.Station
 import com.example.data.StationRepository
+import com.example.playback.PlaybackMode
 import com.example.playback.PlaybackService
+import com.example.playback.WebPlaybackManager
+import com.example.playback.WebSongMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,11 +82,27 @@ class MainViewModel(
 
     // Player State
     private var mediaController: MediaController? = null
+    private val _playbackMode = MutableStateFlow(PlaybackMode.NATIVE)
+    val playbackMode: StateFlow<PlaybackMode> = _playbackMode.asStateFlow()
+
+    val webMetadata: StateFlow<WebSongMetadata> = WebPlaybackManager.currentMetadata
+    val isWebPlaybackActive: StateFlow<Boolean> = WebPlaybackManager.isWebPlaybackActive
+
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
+    private val _playbackSessionSeconds = MutableStateFlow(0L)
+    val playbackSessionSeconds: StateFlow<Long> = _playbackSessionSeconds.asStateFlow()
+
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    private val _playbackErrorMessage = MutableStateFlow<String?>(null)
+    val playbackErrorMessage: StateFlow<String?> = _playbackErrorMessage.asStateFlow()
+
+    fun clearPlaybackError() {
+        _playbackErrorMessage.value = null
+    }
 
     private val _currentStation = MutableStateFlow<Station?>(null)
     val currentStation: StateFlow<Station?> = _currentStation.asStateFlow()
@@ -109,14 +128,29 @@ class MainViewModel(
         allStations.filter { station ->
             val matchesCategory = when (category) {
                 "All", "All Channels" -> true
-                "Bhakthi Radios", "Bhakti Music Radios" -> station.category.contains("Bhakti", ignoreCase = true) || station.category.contains("Bhakthi", ignoreCase = true)
-                "News & Talk", "News Radios" -> station.category.contains("News", ignoreCase = true)
-                "Bangla Radios", "Bangla Radio" -> station.category.contains("Bangla", ignoreCase = true) || station.category.contains("Bengali", ignoreCase = true)
-                else -> station.category.equals(category, ignoreCase = true) || 
-                        station.category.contains(category.replace(" Radios", "").replace(" Radio", ""), ignoreCase = true)
+                "AIR" -> station.category.equals("AIR", ignoreCase = true) || station.category.contains("All India", ignoreCase = true)
+                "Bollywood" -> station.category.contains("Bollywood", ignoreCase = true)
+                "Hindi FM" -> station.category.contains("Hindi", ignoreCase = true)
+                "Classics & Evergreen" -> station.category.contains("Classic", ignoreCase = true) || station.category.contains("Evergreen", ignoreCase = true)
+                "Bhakti" -> station.category.contains("Bhakt", ignoreCase = true)
+                "Punjabi" -> station.category.contains("Punjabi", ignoreCase = true)
+                "Tamil" -> station.category.contains("Tamil", ignoreCase = true)
+                "Malayalam" -> station.category.contains("Malayalam", ignoreCase = true)
+                "Telugu" -> station.category.contains("Telugu", ignoreCase = true)
+                "Kannada" -> station.category.contains("Kannada", ignoreCase = true)
+                "Bangla" -> station.category.contains("Bangla", ignoreCase = true) || station.category.contains("Bengali", ignoreCase = true)
+                "Gujarati" -> station.category.contains("Gujarati", ignoreCase = true)
+                "Marathi" -> station.category.contains("Marathi", ignoreCase = true)
+                "North East" -> station.category.contains("North East", ignoreCase = true)
+                "English" -> station.category.contains("English", ignoreCase = true)
+                "News & Talk" -> station.category.contains("News", ignoreCase = true)
+                "Artist Specials" -> station.category.contains("Artist", ignoreCase = true)
+                "Community" -> station.category.contains("Community", ignoreCase = true)
+                else -> station.category.equals(category, ignoreCase = true) || station.category.contains(category, ignoreCase = true)
             }
             val matchesSearch = query.isEmpty() ||
                     station.name.contains(query, ignoreCase = true) ||
+                    station.slogan.contains(query, ignoreCase = true) ||
                     station.category.contains(query, ignoreCase = true) ||
                     station.location.contains(query, ignoreCase = true)
             matchesCategory && matchesSearch
@@ -129,12 +163,15 @@ class MainViewModel(
 
     // UI Customization Preferences
     private val _websiteOpenMode = MutableStateFlow(
-        WebsiteOpenMode.fromKey(sharedPreferences.getString("website_open_mode", WebsiteOpenMode.ASK_EVERY_TIME.name))
+        WebsiteOpenMode.fromKey(sharedPreferences.getString("website_open_mode", WebsiteOpenMode.CHROME.name))
     )
     val websiteOpenMode: StateFlow<WebsiteOpenMode> = _websiteOpenMode.asStateFlow()
 
-    private val _accentColorId = MutableStateFlow(sharedPreferences.getString("accent_color_id", "pink") ?: "pink")
+    private val _accentColorId = MutableStateFlow(sharedPreferences.getString("accent_color_id", "orange") ?: "orange")
     val accentColorId: StateFlow<String> = _accentColorId.asStateFlow()
+
+    private val _appLanguage = MutableStateFlow(sharedPreferences.getString("app_language", "English") ?: "English")
+    val appLanguage: StateFlow<String> = _appLanguage.asStateFlow()
 
     private val _autoPlayOnLaunch = MutableStateFlow(sharedPreferences.getBoolean("auto_play_on_launch", true))
     val autoPlayOnLaunch: StateFlow<Boolean> = _autoPlayOnLaunch.asStateFlow()
@@ -224,6 +261,7 @@ class MainViewModel(
     val isScanningNearby: StateFlow<Boolean> = _isScanningNearby.asStateFlow()
 
     // Sleep Timer & Player State Extensions
+    private var sleepTimerJob: kotlinx.coroutines.Job? = null
     private val _sleepTimerRemaining = MutableStateFlow(0) // minutes
     val sleepTimerRemaining: StateFlow<Int> = _sleepTimerRemaining.asStateFlow()
 
@@ -255,6 +293,7 @@ class MainViewModel(
     // Physical Equalizer & BassBoost AudioFX references
     private var physicalEq: Equalizer? = null
     private var physicalBassBoost: BassBoost? = null
+    private var audioFxSupported: Boolean = true
 
     init {
         setupMediaController()
@@ -262,6 +301,16 @@ class MainViewModel(
         registerAudioRouteListener()
         refreshAudioDevices(context)
         startListeningTimer()
+        initWebPlayback()
+    }
+
+    private fun initWebPlayback() {
+        WebPlaybackManager.init(context)
+        WebPlaybackManager.onWebPlaybackStarted = {
+            _playbackMode.value = PlaybackMode.WEB
+            mediaController?.stop()
+            _isPlaying.value = false
+        }
     }
 
     private fun registerAudioRouteListener() {
@@ -300,9 +349,9 @@ class MainViewModel(
     }
 
     private fun initPhysicalAudioEffects() {
+        if (!audioFxSupported) return
         try {
             if (physicalEq == null) {
-                // Audio session 0 attaches to global audio output
                 physicalEq = Equalizer(0, 0).apply {
                     enabled = _eqEnabled.value
                 }
@@ -313,8 +362,17 @@ class MainViewModel(
                 }
             }
             applyEqualizerToPhysical()
-        } catch (e: Exception) {
-            Log.d("MainViewModel", "Physical AudioFX init fallback: ${e.message}")
+        } catch (t: Throwable) {
+            audioFxSupported = false
+            try {
+                physicalEq?.release()
+            } catch (_: Throwable) {}
+            try {
+                physicalBassBoost?.release()
+            } catch (_: Throwable) {}
+            physicalEq = null
+            physicalBassBoost = null
+            Log.w("MainViewModel", "Physical AudioFX unavailable on this system/device: ${t.message}")
         }
     }
 
@@ -341,6 +399,14 @@ class MainViewModel(
                                 val found = stations.value.find { it.id == id }
                                 if (found != null && found.id != _currentStation.value?.id) {
                                     _currentStation.value = found
+                                    sharedPreferences.edit().putInt("last_played_station_id", found.id).apply()
+                                    val currentStreakObj = _streakData.value
+                                    val updatedPlayedSet = currentStreakObj.playedStationIds + found.id
+                                    _streakData.value = currentStreakObj.copy(
+                                        playedStationIds = updatedPlayedSet,
+                                        todayListeningSeconds = currentStreakObj.todayListeningSeconds.coerceAtLeast(10L)
+                                    )
+                                    saveStreakToPrefs(_streakData.value)
                                     viewModelScope.launch {
                                         repository.addRecent(found.id)
                                     }
@@ -351,6 +417,8 @@ class MainViewModel(
                         override fun onPlayerError(error: PlaybackException) {
                             _isPlaying.value = false
                             _isLoading.value = false
+                            val stationName = _currentStation.value?.name ?: "Radio station"
+                            _playbackErrorMessage.value = "$stationName stream is currently unavailable. Try another channel."
                         }
                     })
 
@@ -369,7 +437,12 @@ class MainViewModel(
     }
 
     fun playStation(station: Station) {
+        _playbackErrorMessage.value = null
+        _playbackMode.value = PlaybackMode.NATIVE
+        WebPlaybackManager.stopWebPlayback(context)
+
         _currentStation.value = station
+        _playbackSessionSeconds.value = 0L
         sharedPreferences.edit().putInt("last_played_station_id", station.id).apply()
         _isLoading.value = true
         
@@ -394,36 +467,50 @@ class MainViewModel(
             }
 
             mediaController?.let { controller ->
-                val list = filteredStations.value.ifEmpty { stations.value }
+                val list = if (stations.value.isNotEmpty()) stations.value else filteredStations.value
                 if (list.isNotEmpty() && list.any { it.id == station.id }) {
                     val mediaItems = list.map { s ->
+                        val artUri = if (s.logo.isNotBlank()) {
+                            android.net.Uri.parse(s.logo)
+                        } else {
+                            android.net.Uri.parse("https://lalit-op.github.io/harshu/radio/logo.png")
+                        }
+                        val subtitleText = if (s.category.isNotBlank()) s.category else "Live Radio"
+                        val artistText = if (s.slogan.isNotBlank()) s.slogan else "$subtitleText • Wave Radio"
+                        val metaBuilder = MediaMetadata.Builder()
+                            .setTitle(s.name)
+                            .setArtist(artistText)
+                            .setSubtitle(subtitleText)
+                            .setAlbumTitle("Wave Radio Live")
+                            .setArtworkUri(artUri)
+
                         MediaItem.Builder()
                             .setMediaId(s.id.toString())
                             .setUri(s.url)
-                            .setMediaMetadata(
-                                MediaMetadata.Builder()
-                                    .setTitle(s.name)
-                                    .setArtist("${s.category} • ${s.location}")
-                                    .setAlbumTitle("Wave Radio Live")
-                                    .setArtworkUri(android.net.Uri.parse(s.image))
-                                    .build()
-                            )
+                            .setMediaMetadata(metaBuilder.build())
                             .build()
                     }
                     val targetIndex = list.indexOfFirst { it.id == station.id }.coerceAtLeast(0)
                     controller.setMediaItems(mediaItems, targetIndex, 0L)
                 } else {
+                    val artUri = if (station.logo.isNotBlank()) {
+                        android.net.Uri.parse(station.logo)
+                    } else {
+                        android.net.Uri.parse("https://lalit-op.github.io/harshu/radio/logo.png")
+                    }
+                    val subtitleText = if (station.category.isNotBlank()) station.category else "Live Radio"
+                    val artistText = if (station.slogan.isNotBlank()) station.slogan else "$subtitleText • Wave Radio"
+                    val metaBuilder = MediaMetadata.Builder()
+                        .setTitle(station.name)
+                        .setArtist(artistText)
+                        .setSubtitle(subtitleText)
+                        .setAlbumTitle("Wave Radio Live")
+                        .setArtworkUri(artUri)
+
                     val singleItem = MediaItem.Builder()
                         .setMediaId(station.id.toString())
                         .setUri(station.url)
-                        .setMediaMetadata(
-                            MediaMetadata.Builder()
-                                .setTitle(station.name)
-                                .setArtist("${station.category} • ${station.location}")
-                                .setAlbumTitle("Wave Radio Live")
-                                .setArtworkUri(android.net.Uri.parse(station.image))
-                                .build()
-                        )
+                        .setMediaMetadata(metaBuilder.build())
                         .build()
                     controller.setMediaItem(singleItem)
                 }
@@ -437,6 +524,15 @@ class MainViewModel(
     }
 
     fun togglePlayPause() {
+        if (_playbackMode.value == PlaybackMode.WEB) {
+            if (WebPlaybackManager.currentMetadata.value.isPlaying) {
+                WebPlaybackManager.pause()
+            } else {
+                WebPlaybackManager.play()
+            }
+            return
+        }
+
         if (_currentStation.value == null && stations.value.isNotEmpty()) {
             _currentStation.value = stations.value.first()
         }
@@ -460,6 +556,10 @@ class MainViewModel(
     }
 
     fun nextStation() {
+        if (_playbackMode.value == PlaybackMode.WEB) {
+            WebPlaybackManager.next()
+            return
+        }
         val currentList = filteredStations.value.ifEmpty { stations.value }
         val current = _currentStation.value
         if (currentList.isNotEmpty() && current != null) {
@@ -470,6 +570,10 @@ class MainViewModel(
     }
 
     fun prevStation() {
+        if (_playbackMode.value == PlaybackMode.WEB) {
+            WebPlaybackManager.previous()
+            return
+        }
         val currentList = filteredStations.value.ifEmpty { stations.value }
         val current = _currentStation.value
         if (currentList.isNotEmpty() && current != null) {
@@ -477,6 +581,26 @@ class MainViewModel(
             val prevIndex = if (currentIndex <= 0) currentList.size - 1 else currentIndex - 1
             playStation(currentList[prevIndex])
         }
+    }
+
+    fun switchToWebPlayback() {
+        _playbackMode.value = PlaybackMode.WEB
+        mediaController?.stop()
+        _isPlaying.value = false
+        WebPlaybackManager.play()
+    }
+
+    fun switchToNativePlayback() {
+        _playbackMode.value = PlaybackMode.NATIVE
+        WebPlaybackManager.stopWebPlayback(context)
+        _currentStation.value?.let { playStation(it) } ?: run {
+            if (stations.value.isNotEmpty()) playStation(stations.value.first())
+        }
+    }
+
+    fun pauseNativePlayback() {
+        mediaController?.pause()
+        _isPlaying.value = false
     }
 
     fun toggleShuffle() {
@@ -499,9 +623,10 @@ class MainViewModel(
     }
 
     fun setSleepTimer(minutes: Int) {
+        sleepTimerJob?.cancel()
         _sleepTimerRemaining.value = minutes
         if (minutes > 0) {
-            viewModelScope.launch {
+            sleepTimerJob = viewModelScope.launch {
                 var remaining = minutes
                 while (remaining > 0 && _sleepTimerRemaining.value > 0) {
                     delay(60000)
@@ -549,6 +674,20 @@ class MainViewModel(
     fun setAutoPlayOnLaunch(enabled: Boolean) {
         _autoPlayOnLaunch.value = enabled
         sharedPreferences.edit().putBoolean("auto_play_on_launch", enabled).apply()
+    }
+
+    fun setAppLanguage(lang: String) {
+        _appLanguage.value = lang
+        sharedPreferences.edit().putString("app_language", lang).apply()
+    }
+
+    fun resetSettingsToDefault() {
+        setGlassStyle("classic")
+        setFontSizeOption("Medium")
+        setAppLanguage("English")
+        setWebsiteOpenMode(WebsiteOpenMode.CHROME)
+        setAccentColor("orange")
+        setAutoPlayOnLaunch(false)
     }
 
     fun setFontSizeOption(option: String) {
@@ -668,6 +807,7 @@ class MainViewModel(
     }
 
     private fun applyEqualizerToPhysical() {
+        if (!audioFxSupported) return
         try {
             if (physicalEq == null) {
                 initPhysicalAudioEffects()
@@ -702,8 +842,9 @@ class MainViewModel(
                     }
                 }
             }
-        } catch (e: Exception) {
-            Log.d("MainViewModel", "applyEqualizerToPhysical error: ${e.message}")
+        } catch (t: Throwable) {
+            audioFxSupported = false
+            Log.d("MainViewModel", "applyEqualizerToPhysical unavailable: ${t.message}")
         }
     }
 
@@ -1013,58 +1154,23 @@ class MainViewModel(
     }
 
     private fun tickListeningTime() {
-        val todayStr = getTodayDateString()
-        val currentHour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-
-        val isNightOwl = currentHour in 0..4
-        val isEarlyBird = currentHour in 5..6
-
+        _playbackSessionSeconds.value += 1
         val current = _streakData.value
         val newTodaySec = current.todayListeningSeconds + 1
         val newTotalSec = current.totalListeningSeconds + 1
 
-        var updatedCurrentStreak = current.currentStreak
-        var updatedLongestStreak = current.longestStreak
-        var updatedLastDate = current.lastActiveDate
-        var shouldTriggerCelebration = false
-
-        // Check 10-min milestone (600s)
-        if (newTodaySec >= 600L && current.lastActiveDate != todayStr) {
-            val yesterdayStr = getYesterdayDateString()
-            if (current.lastActiveDate == yesterdayStr) {
-                updatedCurrentStreak += 1
-            } else if (current.lastActiveDate.isEmpty()) {
-                updatedCurrentStreak = 1
-            } else {
-                // Streak missed or reset
-                updatedCurrentStreak = 1
-            }
-            updatedLongestStreak = maxOf(updatedLongestStreak, updatedCurrentStreak)
-            updatedLastDate = todayStr
-            shouldTriggerCelebration = true
-        }
-
         val updated = current.copy(
-            currentStreak = updatedCurrentStreak,
-            longestStreak = updatedLongestStreak,
             todayListeningSeconds = newTodaySec,
-            totalListeningSeconds = newTotalSec,
-            lastActiveDate = updatedLastDate,
-            hasListenedNightOwl = current.hasListenedNightOwl || isNightOwl,
-            hasListenedEarlyBird = current.hasListenedEarlyBird || isEarlyBird
+            totalListeningSeconds = newTotalSec
         )
 
         _streakData.value = updated
 
-        if (shouldTriggerCelebration) {
-            _streakCelebration.value = StreakCelebrationEvent(
-                streakDays = updatedCurrentStreak,
-                message = "You completed your 10-min daily radio listening goal!"
-            )
-        }
-
-        if (newTodaySec % 10 == 0L) {
-            saveStreakToPrefs(updated)
+        if (newTodaySec % 30 == 0L) {
+            sharedPreferences.edit()
+                .putLong("streak_today_sec", newTodaySec)
+                .putLong("streak_total_sec", newTotalSec)
+                .apply()
         }
     }
 
@@ -1073,38 +1179,11 @@ class MainViewModel(
     }
 
     fun triggerStreakCelebration() {
-        _streakCelebration.value = StreakCelebrationEvent(
-            streakDays = _streakData.value.currentStreak,
-            message = "Keep listening every day!"
-        )
+        // Streak system disabled
     }
 
     fun simulate10MinListening() {
-        val todayStr = getTodayDateString()
-        val current = _streakData.value
-
-        var updatedCurrentStreak = current.currentStreak
-        var updatedLongestStreak = current.longestStreak
-
-        if (current.lastActiveDate != todayStr) {
-            updatedCurrentStreak += 1
-            updatedLongestStreak = maxOf(updatedLongestStreak, updatedCurrentStreak)
-        }
-
-        val updated = current.copy(
-            currentStreak = updatedCurrentStreak,
-            longestStreak = updatedLongestStreak,
-            todayListeningSeconds = 600L,
-            lastActiveDate = todayStr
-        )
-
-        _streakData.value = updated
-        saveStreakToPrefs(updated)
-
-        _streakCelebration.value = StreakCelebrationEvent(
-            streakDays = updatedCurrentStreak,
-            message = "You earned your daily radio streak! 🔥"
-        )
+        // Streak system disabled
     }
 
     private fun saveStreakToPrefs(data: StreakData) {

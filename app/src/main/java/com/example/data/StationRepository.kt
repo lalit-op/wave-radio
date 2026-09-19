@@ -30,14 +30,21 @@ class StationRepository(
             val parsedList = mutableListOf<Station>()
             for (i in 0 until jsonArray.length()) {
                 val jsonObject = jsonArray.getJSONObject(i)
+                val logo = jsonObject.optString("logo", jsonObject.optString("image", ""))
                 parsedList.add(
                     Station(
-                        id = jsonObject.optInt("id", i + 1),
+                        id = jsonObject.getInt("id"),
                         name = jsonObject.getString("name"),
-                        category = jsonObject.getString("category"),
+                        slogan = jsonObject.optString("slogan", ""),
+                        location = jsonObject.optString("location", "India"),
                         url = jsonObject.getString("url"),
-                        image = jsonObject.getString("image"),
-                        location = jsonObject.optString("location", "Internet")
+                        logo = logo,
+                        color = jsonObject.optString("color", "#00F0FF"),
+                        category = jsonObject.getString("category"),
+                        isPopular = jsonObject.optBoolean("isPopular", false),
+                        isTrending = jsonObject.optBoolean("isTrending", false),
+                        isFavorite = jsonObject.optBoolean("isFavorite", false),
+                        image = logo
                     )
                 )
             }
@@ -55,7 +62,7 @@ class StationRepository(
         stationDao.getFavorites()
     ) { allStations, favoriteEntities ->
         val favIds = favoriteEntities.map { it.stationId }.toSet()
-        allStations.filter { it.id in favIds }
+        allStations.filter { it.id in favIds }.map { it.copy(isFavorite = true) }
     }
 
     // Reactive recently played flow mapped to Station objects

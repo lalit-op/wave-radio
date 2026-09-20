@@ -6,13 +6,15 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.toBitmap
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -27,16 +29,34 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
+import coil.Coil
+import coil.request.ImageRequest
 import com.example.MainActivity
 import com.example.R
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArraySet
 
+/**
+ * AndroidX Media3 MediaSessionService managing live radio streaming,
+ * dynamic edge-lit media card rendering, and custom hexagonal notification controls.
+ */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
@@ -48,8 +68,12 @@ class PlaybackService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var forwardingPlayer: RadioForwardingPlayer? = null
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
+
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var cachedStationLogo: Bitmap? = null
 
     private val defaultAppLogoUri: Uri by lazy {
         Uri.parse("android.resource://$packageName/${R.drawable.ic_notification_app_logo}")
@@ -73,7 +97,7 @@ class PlaybackService : MediaSessionService() {
                 enabled = true
             }
         } catch (e: Throwable) {
-            android.util.Log.d("PlaybackService", "Audio effects initialization on session $sessionId bypassed: ${e.message}")
+            android.util.Log.d("PlaybackService", "Audio effects bypassed: ${e.message}")
             releaseAudioEffects()
         }
     }
@@ -106,15 +130,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun setupNotificationProvider() {
-        val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
-            .setChannelId(CHANNEL_ID)
-            .setChannelName(R.string.app_name)
-            .setNotificationId(NOTIFICATION_ID)
-            .build()
-            .apply {
-                // Application notification logo requested by user
-                setSmallIcon(R.drawable.ic_notification_app_logo)
-            }
+        val notificationProvider = WaveMediaNotificationProvider(this)
         setMediaNotificationProvider(notificationProvider)
     }
 
@@ -133,13 +149,12 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        // Optimized load control for live audio streams: fast start, minimal memory footprint
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15_000, // minBufferMs
-                30_000, // maxBufferMs
-                1_500,  // bufferForPlaybackMs
-                3_000   // bufferForPlaybackAfterRebufferMs
+                15_000,
+                30_000,
+                1_500,
+                3_000
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -153,7 +168,7 @@ class PlaybackService : MediaSessionService() {
             .setAudioAttributes(audioAttributes, true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setLoadControl(loadControl)
-            .setHandleAudioBecomingNoisy(true) // Pauses when headphones unplugged
+            .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
                 playWhenReady = false
@@ -162,6 +177,16 @@ class PlaybackService : MediaSessionService() {
                     override fun onAudioSessionIdChanged(audioSessionId: Int) {
                         super.onAudioSessionIdChanged(audioSessionId)
                         attachAudioEffects(audioSessionId)
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        super.onIsPlayingChanged(isPlaying)
+                        forwardingPlayer?.notifyMetadataChanged()
+                    }
+
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        super.onMediaItemTransition(mediaItem, reason)
+                        fetchStationArtwork(mediaItem?.mediaMetadata?.artworkUri)
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -173,10 +198,9 @@ class PlaybackService : MediaSessionService() {
 
         player = exo
 
-        // ForwardingPlayer guarantees running channel logo, removes notification seek bar, and provides Next & Previous
-        val forwardingPlayer = RadioForwardingPlayer(exo, defaultAppLogoUri)
+        val radioPlayer = RadioForwardingPlayer(exo, defaultAppLogoUri)
+        forwardingPlayer = radioPlayer
 
-        // Tapping the notification opens MainActivity on the player screen
         val sessionIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra("OPEN_SCREEN", "player")
@@ -189,11 +213,45 @@ class PlaybackService : MediaSessionService() {
         )
 
         val bitmapLoader = CacheBitmapLoader(CoilBitmapLoader(this))
-        mediaSession = MediaSession.Builder(this, forwardingPlayer)
+        mediaSession = MediaSession.Builder(this, radioPlayer)
             .setSessionActivity(sessionActivityPendingIntent)
             .setBitmapLoader(bitmapLoader)
             .setCallback(RadioSessionCallback())
             .build()
+    }
+
+    private fun fetchStationArtwork(uri: Uri?) {
+        cachedStationLogo = null
+        val p = forwardingPlayer
+        p?.customArtworkData = null
+        p?.notifyMetadataChanged()
+
+        if (uri == null) {
+            return
+        }
+
+        val request = ImageRequest.Builder(this)
+            .data(uri)
+            .allowHardware(false)
+            .size(512, 512)
+            .target(
+                onSuccess = { drawable ->
+                    val bmp = (drawable as? BitmapDrawable)?.bitmap
+                        ?: drawable.toBitmap(512, 512, Bitmap.Config.ARGB_8888)
+                    cachedStationLogo = bmp
+                    val stream = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                    p?.customArtworkData = stream.toByteArray()
+                    p?.notifyMetadataChanged()
+                },
+                onError = {
+                    cachedStationLogo = null
+                    p?.customArtworkData = null
+                    p?.notifyMetadataChanged()
+                }
+            )
+            .build()
+        Coil.imageLoader(this).enqueue(request)
     }
 
     private inner class RadioSessionCallback : MediaSession.Callback {
@@ -205,8 +263,6 @@ class PlaybackService : MediaSessionService() {
                 .add(SessionCommand(ACTION_STOP_RADIO, Bundle.EMPTY))
                 .build()
 
-            // Keep ONLY backward (previous station), play/pause, and forward (next station).
-            // Seek bar / scrubbing actions are explicitly excluded.
             val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
                 .add(Player.COMMAND_SEEK_TO_NEXT)
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS)
@@ -219,7 +275,6 @@ class PlaybackService : MediaSessionService() {
                 .remove(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)
                 .build()
 
-            // Empty custom layout: keep strictly backward, play/pause, forward in notification panel
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands)
                 .setAvailablePlayerCommands(playerCommands)
@@ -255,6 +310,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         releaseAudioEffects()
         mediaSession?.run {
             player.release()
@@ -266,15 +322,108 @@ class PlaybackService : MediaSessionService() {
     }
 
     /**
+     * Custom MediaNotificationProvider implementing modern hexagonal shape-based controls
+     * and compact layout styling.
+     */
+    @OptIn(UnstableApi::class)
+    private inner class WaveMediaNotificationProvider(context: Context) :
+        DefaultMediaNotificationProvider(context) {
+
+        init {
+            setSmallIcon(R.drawable.ic_notification_app_logo)
+        }
+
+        override fun getMediaButtons(
+            session: MediaSession,
+            playerCommands: Player.Commands,
+            customLayout: ImmutableList<CommandButton>,
+            showPauseButton: Boolean
+        ): ImmutableList<CommandButton> {
+            val playPauseIcon = if (showPauseButton) {
+                R.drawable.ic_media_pause_hexagon
+            } else {
+                R.drawable.ic_media_play_hexagon
+            }
+            val playPauseName = if (showPauseButton) "Pause" else "Play"
+
+            val prevButton = CommandButton.Builder()
+                .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .setIconResId(R.drawable.ic_media_prev_hexagon)
+                .setDisplayName("Previous Station")
+                .build()
+
+            val playButton = CommandButton.Builder()
+                .setPlayerCommand(Player.COMMAND_PLAY_PAUSE)
+                .setIconResId(playPauseIcon)
+                .setDisplayName(playPauseName)
+                .build()
+
+            val nextButton = CommandButton.Builder()
+                .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .setIconResId(R.drawable.ic_media_next_hexagon)
+                .setDisplayName("Next Station")
+                .build()
+
+            return ImmutableList.of(prevButton, playButton, nextButton)
+        }
+
+        override fun addNotificationActions(
+            session: MediaSession,
+            mediaButtons: ImmutableList<CommandButton>,
+            builder: NotificationCompat.Builder,
+            actionFactory: MediaNotification.ActionFactory
+        ): IntArray {
+            builder.setChannelId(CHANNEL_ID)
+            builder.setSmallIcon(R.drawable.ic_notification_app_logo)
+            builder.setSubText("🔴 LIVE • All India Radio (AIR)")
+            builder.color = 0xFFFF7A00.toInt()
+            builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+            super.addNotificationActions(session, mediaButtons, builder, actionFactory)
+            // Display all three buttons in compact mode
+            return intArrayOf(0, 1, 2)
+        }
+
+        override fun getNotificationContentTitle(metadata: MediaMetadata): CharSequence? {
+            val title = metadata.title
+            return if (!title.isNullOrBlank()) title else "Wave Radio"
+        }
+
+        override fun getNotificationContentText(metadata: MediaMetadata): CharSequence? {
+            val artist = metadata.artist
+            val subtitle = metadata.subtitle
+            return if (!artist.isNullOrBlank()) artist else if (!subtitle.isNullOrBlank()) subtitle else "Live Radio Stream"
+        }
+    }
+
+    /**
      * Custom ForwardingPlayer that:
      * 1. Completely suppresses the notification seek bar by advertising live indeterminate audio streams.
-     * 2. Displays the running channel's logo as the media artwork in the notification panel (with fallback to app logo).
+     * 2. Displays the dynamically rendered edge-lit card as the media artwork in the notification panel.
      * 3. Wires forward (next station) and backward (previous station) controls smoothly.
      */
     private class RadioForwardingPlayer(
         private val wrappedPlayer: Player,
         private val fallbackAppLogoUri: Uri
     ) : ForwardingPlayer(wrappedPlayer) {
+
+        var customArtworkData: ByteArray? = null
+        private val registeredListeners = CopyOnWriteArraySet<Player.Listener>()
+
+        override fun addListener(listener: Player.Listener) {
+            registeredListeners.add(listener)
+            super.addListener(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+            registeredListeners.remove(listener)
+            super.removeListener(listener)
+        }
+
+        fun notifyMetadataChanged() {
+            val meta = getMediaMetadata()
+            registeredListeners.forEach { it.onMediaMetadataChanged(meta) }
+        }
 
         // --- Live Stream / Seek Bar Elimination ---
         override fun isCurrentMediaItemLive(): Boolean = true
@@ -337,12 +486,10 @@ class PlaybackService : MediaSessionService() {
 
         override fun getAvailableCommands(): Player.Commands {
             val base = super.getAvailableCommands().buildUpon()
-            // Remove seek actions so Android SystemUI omits the seekbar / progress scrubber
             base.remove(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
                 .remove(COMMAND_SEEK_BACK)
                 .remove(COMMAND_SEEK_FORWARD)
                 .remove(COMMAND_SEEK_TO_DEFAULT_POSITION)
-            // Guarantee Next and Previous station options in notification panel
             base.add(COMMAND_SEEK_TO_NEXT)
                 .add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                 .add(COMMAND_SEEK_TO_PREVIOUS)
@@ -355,12 +502,12 @@ class PlaybackService : MediaSessionService() {
             val base = wrappedPlayer.mediaMetadata
             val currentItemMeta = wrappedPlayer.currentMediaItem?.mediaMetadata
 
-            val title = if (!base.title.isNullOrBlank()) base.title else (currentItemMeta?.title ?: "Wave Radio")
-            val artist = if (!base.artist.isNullOrBlank()) base.artist else (currentItemMeta?.artist ?: "Live Stream")
-            val subtitle = if (!base.subtitle.isNullOrBlank()) base.subtitle else (currentItemMeta?.subtitle ?: "Wave Radio")
-            val albumTitle = if (!base.albumTitle.isNullOrBlank()) base.albumTitle else (currentItemMeta?.albumTitle ?: "Wave Radio Live")
+            val title = if (!currentItemMeta?.title.isNullOrBlank()) currentItemMeta?.title else if (!base.title.isNullOrBlank()) base.title else "Wave Radio"
+            val artist = if (!currentItemMeta?.artist.isNullOrBlank()) currentItemMeta?.artist else if (!base.artist.isNullOrBlank()) base.artist else "All India Radio (AIR)"
+            val subtitle = if (!currentItemMeta?.subtitle.isNullOrBlank()) currentItemMeta?.subtitle else if (!base.subtitle.isNullOrBlank()) base.subtitle else "Live Radio"
+            val albumTitle = if (!currentItemMeta?.albumTitle.isNullOrBlank()) currentItemMeta?.albumTitle else if (!base.albumTitle.isNullOrBlank()) base.albumTitle else "Wave Radio Live"
+            val genre = if (!currentItemMeta?.genre.isNullOrBlank()) currentItemMeta?.genre else if (!base.genre.isNullOrBlank()) base.genre else "AIR"
 
-            // Running channel's logo: use current item's artwork URI first
             val channelArtworkUri = currentItemMeta?.artworkUri ?: base.artworkUri ?: fallbackAppLogoUri
 
             val builder = base.buildUpon()
@@ -368,16 +515,15 @@ class PlaybackService : MediaSessionService() {
                 .setArtist(artist)
                 .setSubtitle(subtitle)
                 .setAlbumTitle(albumTitle)
+                .setGenre(genre)
                 .setArtworkUri(channelArtworkUri)
 
-            if (currentItemMeta?.artworkData != null) {
-                builder.setArtworkData(currentItemMeta.artworkData, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            } else if (base.artworkData != null) {
-                builder.setArtworkData(base.artworkData, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            val artData = customArtworkData ?: currentItemMeta?.artworkData ?: base.artworkData
+            if (artData != null) {
+                builder.setArtworkData(artData, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
             }
 
             return builder.build()
         }
     }
 }
-

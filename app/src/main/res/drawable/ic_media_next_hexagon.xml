@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- Dark translucent glass hexagonal button -->
+    <path
+        android:pathData="M 24,4.5 L 41,14.3 L 41,33.7 L 24,43.5 L 7,33.7 L 7,14.3 Z"
+        android:fillColor="#D9161822"
+        android:strokeColor="#4DFFFFFF"
+        android:strokeWidth="1.2" />
+    <!-- Next track icon -->
+    <path
+        android:pathData="M 32,16 L 29.5,16 L 29.5,32 L 32,32 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M 16,16 L 28,24 L 16,32 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

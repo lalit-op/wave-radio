@@ -26,8 +26,11 @@ import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -97,6 +100,26 @@ class WebPlaybackService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var currentArtworkUrl: String? = null
     private var currentArtworkBitmap: Bitmap? = null
+    private var currentPhase: Float = 0f
+    private var animationJob: Job? = null
+
+    private fun startEdgeLightingAnimation(meta: WebSongMetadata) {
+        animationJob?.cancel()
+        animationJob = serviceScope.launch {
+            while (isActive && meta.isPlaying) {
+                delay(850L)
+                currentPhase = (currentPhase + 0.125f) % 1.0f
+                val artToUse = currentArtworkBitmap ?: decodeFallbackBitmap()
+                applyMetadataAndNotification(meta, artToUse)
+            }
+        }
+    }
+
+    private fun stopEdgeLightingAnimation() {
+        animationJob?.cancel()
+        animationJob = null
+        currentPhase = 0f
+    }
 
     private fun decodeFallbackBitmap(): Bitmap? {
         return try {
@@ -303,12 +326,19 @@ class WebPlaybackService : Service() {
 
         session.setPlaybackState(stateBuilder.build())
 
-        // 2. Synchronously apply notification with current/fallback artwork
+        // 2. Manage edge-lighting animation
+        if (meta.isPlaying) {
+            startEdgeLightingAnimation(meta)
+        } else {
+            stopEdgeLightingAnimation()
+        }
+
+        // 3. Synchronously apply notification with current/fallback artwork
         val fallback = decodeFallbackBitmap()
         val artToUse = currentArtworkBitmap ?: fallback
         applyMetadataAndNotification(meta, artToUse)
 
-        // 3. Asynchronously load channel artwork when artworkUrl is provided
+        // 4. Asynchronously load channel artwork when artworkUrl is provided
         if (meta.artworkUrl.isNotBlank() && meta.artworkUrl != currentArtworkUrl) {
             currentArtworkUrl = meta.artworkUrl
             serviceScope.launch {
@@ -324,22 +354,31 @@ class WebPlaybackService : Service() {
     private fun applyMetadataAndNotification(meta: WebSongMetadata, artwork: Bitmap? = null) {
         val session = mediaSession ?: return
 
-        val artToUse = artwork ?: currentArtworkBitmap ?: decodeFallbackBitmap()
+        val rawArt = artwork ?: currentArtworkBitmap ?: decodeFallbackBitmap()
+        val title = meta.title.ifBlank { "Vividh Bharati (विविध भारती)" }
+        val artist = meta.artist.ifBlank { "All India Radio (AIR)" }
+
+        val cardArt = MediaCardArtworkRenderer.render(
+            context = this,
+            stationLogo = rawArt,
+            stationTitle = title,
+            category = "AIR",
+            slogan = artist,
+            isPlaying = meta.isPlaying,
+            phase = currentPhase
+        )
 
         val metadataBuilder = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, meta.title.ifBlank { "Wave Radio Live" })
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, meta.artist.ifBlank { "Live Stream" })
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, meta.album.ifBlank { "Wave Radio Live" })
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, "🔴 LIVE • $artist")
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "All India Radio Live")
             .putLong(MediaMetadata.METADATA_KEY_DURATION, -1L)
-
-        if (artToUse != null) {
-            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artToUse)
-            metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artToUse)
-        }
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cardArt)
+            .putBitmap(MediaMetadata.METADATA_KEY_ART, cardArt)
 
         session.setMetadata(metadataBuilder.build())
 
-        val notification = buildNotification(meta, artToUse)
+        val notification = buildNotification(meta, cardArt)
 
         try {
             if (meta.isPlaying) {
@@ -353,7 +392,6 @@ class WebPlaybackService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
             } else {
-                // When paused, release strict ongoing foreground lock while keeping notification active in shade
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_DETACH)
                 } else {
@@ -371,7 +409,6 @@ class WebPlaybackService : Service() {
     private fun buildNotification(meta: WebSongMetadata, artwork: Bitmap?): Notification {
         val session = mediaSession ?: throw IllegalStateException("MediaSession null")
 
-        // Action PendingIntents: Backward, Play/Pause, Forward
         val prevPending = PendingIntent.getService(
             this, 101,
             Intent(this, WebPlaybackService::class.java).apply { action = ACTION_PREV },
@@ -379,7 +416,7 @@ class WebPlaybackService : Service() {
         )
 
         val playPauseAction = if (meta.isPlaying) ACTION_PAUSE else ACTION_PLAY
-        val playPauseIcon = if (meta.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseIcon = if (meta.isPlaying) R.drawable.ic_media_pause_hexagon else R.drawable.ic_media_play_hexagon
         val playPauseTitle = if (meta.isPlaying) "Pause" else "Play"
 
         val playPausePending = PendingIntent.getService(
@@ -400,7 +437,6 @@ class WebPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Tapping the notification opens MainActivity on the website player
         val contentIntent = PendingIntent.getActivity(
             this, 100,
             Intent(this, MainActivity::class.java).apply {
@@ -422,8 +458,8 @@ class WebPlaybackService : Service() {
             .setShowActionsInCompactView(0, 1, 2)
 
         val prevAction = Notification.Action.Builder(
-            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_previous),
-            "Previous",
+            android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_media_prev_hexagon),
+            "Previous Station",
             prevPending
         ).build()
 
@@ -434,15 +470,17 @@ class WebPlaybackService : Service() {
         ).build()
 
         val nextAction = Notification.Action.Builder(
-            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_next),
-            "Next",
+            android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_media_next_hexagon),
+            "Next Station",
             nextPending
         ).build()
 
         builder
-            .setContentTitle(meta.title.ifBlank { "Wave Radio Live" })
-            .setContentText(meta.artist.ifBlank { "Live Stream" })
-            .setSubText(meta.album.ifBlank { "Wave Radio • Live Stream" })
+            .setContentTitle(meta.title.ifBlank { "Vividh Bharati (विविध भारती)" })
+            .setContentText(if (meta.artist.isNotBlank()) "🔴 LIVE • ${meta.artist}" else "🔴 LIVE • All India Radio (AIR)")
+            .setSubText("🔴 LIVE • All India Radio (AIR)")
+            .setColor(0xFFFF7A00.toInt())
+            .setColorized(true)
             .setSmallIcon(R.drawable.ic_notification_app_logo)
             .setContentIntent(contentIntent)
             .setDeleteIntent(stopPending)

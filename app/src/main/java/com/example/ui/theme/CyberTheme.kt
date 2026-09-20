@@ -16,6 +16,13 @@ object CyberTheme {
     val AccentOrange = Color(0xFFFF3D00)
     val AccentGold = Color(0xFFFFD700)
 
+    // Official Wave Radio Gradient Language: Orange -> Pink -> Purple -> Blue
+    val WaveOrange = Color(0xFFFF7A00)
+    val WavePink = Color(0xFFFF2A85)
+    val WavePurple = Color(0xFF8E24AA)
+    val WaveBlue = Color(0xFF00E5FF)
+    val WaveGradientColors = listOf(WaveOrange, WavePink, WavePurple, WaveBlue)
+
     fun getAccentColor(id: String): Color {
         return when (id.lowercase()) {
             "pink" -> AccentPink

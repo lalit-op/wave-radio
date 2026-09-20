@@ -19,9 +19,9 @@ import com.google.common.util.concurrent.SettableFuture
 import java.io.IOException
 
 /**
- * High-performance BitmapLoader for AndroidX Media3 that loads live station logos
- * and album artwork via Coil directly into the system notification panel and lock screen.
- * Safely falls back to the high-res Wave Radio logo if the station stream artwork is unavailable.
+ * BitmapLoader for AndroidX Media3 that loads live station logos and artwork
+ * directly for the Android system media notification, lock screen, and system media controls.
+ * Always delivers the real station-specific artwork/logo, falling back safely if unavailable.
  */
 @OptIn(UnstableApi::class)
 class CoilBitmapLoader(private val context: Context) : BitmapLoader {
@@ -44,11 +44,11 @@ class CoilBitmapLoader(private val context: Context) : BitmapLoader {
     private fun decodeFallback(): Bitmap? {
         return try {
             val options = BitmapFactory.Options().apply {
-                inSampleSize = 2 // Downsample from 1024x1024 to 512x512 crisp notification artwork
+                inSampleSize = 1
             }
             BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_app_logo, options)
-                ?: BitmapFactory.decodeResource(context.resources, R.drawable.wave_radio_logo, options)
                 ?: BitmapFactory.decodeResource(context.resources, R.drawable.ic_wave_app_logo, options)
+                ?: BitmapFactory.decodeResource(context.resources, R.drawable.wave_radio_logo, options)
         } catch (e: Throwable) {
             null
         }
@@ -62,25 +62,16 @@ class CoilBitmapLoader(private val context: Context) : BitmapLoader {
             .size(512, 512)
             .target(
                 onSuccess = { drawable ->
-                    try {
-                        val bitmap = (drawable as? BitmapDrawable)?.bitmap
-                            ?: drawable.toBitmap(512, 512, Bitmap.Config.ARGB_8888)
-                        future.set(bitmap)
-                    } catch (e: Throwable) {
-                        val fallback = decodeFallback()
-                        if (fallback != null) {
-                            future.set(fallback)
-                        } else {
-                            future.setException(e)
-                        }
-                    }
+                    val raw = (drawable as? BitmapDrawable)?.bitmap
+                        ?: drawable.toBitmap(512, 512, Bitmap.Config.ARGB_8888)
+                    future.set(raw)
                 },
                 onError = {
                     val fallback = decodeFallback()
                     if (fallback != null) {
                         future.set(fallback)
                     } else {
-                        future.setException(IOException("Failed to load channel artwork for $uri"))
+                        future.setException(IOException("Failed to load artwork from $uri"))
                     }
                 }
             )
@@ -93,10 +84,18 @@ class CoilBitmapLoader(private val context: Context) : BitmapLoader {
         metadata.artworkData?.let { data ->
             return decodeBitmap(data)
         }
-        metadata.artworkUri?.let { uri ->
+
+        val uri = metadata.artworkUri
+        if (uri != null) {
             return loadBitmap(uri)
         }
+
         val fallback = decodeFallback()
-        return if (fallback != null) Futures.immediateFuture(fallback) else null
+        return if (fallback != null) {
+            Futures.immediateFuture(fallback)
+        } else {
+            null
+        }
     }
 }
+

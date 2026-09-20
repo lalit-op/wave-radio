@@ -241,6 +241,15 @@ class MainViewModel(
     private val _userName = MutableStateFlow(sharedPreferences.getString("username", "User") ?: "User")
     val userName: StateFlow<String> = _userName.asStateFlow()
 
+    // Splash Screen State: Controlled by AppSessionManager per application process/session
+    private val _hasSeenSplash = MutableStateFlow(com.example.AppSessionManager.hasShownSplashInProcess)
+    val hasSeenSplash: StateFlow<Boolean> = _hasSeenSplash.asStateFlow()
+
+    fun markSplashSeen() {
+        com.example.AppSessionManager.markSplashShown()
+        _hasSeenSplash.value = true
+    }
+
     private val _userAvatarSeed = MutableStateFlow(
         sharedPreferences.getString("avatar_seed", null)?.takeIf { it != "Unknown" && it.isNotBlank() } ?: "NeonBoy"
     )
@@ -460,13 +469,14 @@ class MainViewModel(
                         } else {
                             defaultLogoUri
                         }
-                        val subtitleText = if (s.category.isNotBlank()) s.category else "Live Radio"
-                        val artistText = if (s.slogan.isNotBlank()) s.slogan else "$subtitleText • Wave Radio"
+                        val subtitleText = if (s.category.isNotBlank()) s.category else "AIR"
+                        val artistText = if (s.slogan.isNotBlank()) "🔴 LIVE • ${s.slogan}" else "🔴 LIVE • All India Radio (AIR)"
                         val metaBuilder = MediaMetadata.Builder()
                             .setTitle(s.name)
                             .setArtist(artistText)
                             .setSubtitle(subtitleText)
-                            .setAlbumTitle("Wave Radio Live")
+                            .setAlbumTitle("All India Radio Live")
+                            .setGenre(subtitleText)
                             .setArtworkUri(stationLogoUri)
 
                         MediaItem.Builder()
@@ -483,13 +493,14 @@ class MainViewModel(
                     } else {
                         defaultLogoUri
                     }
-                    val subtitleText = if (station.category.isNotBlank()) station.category else "Live Radio"
-                    val artistText = if (station.slogan.isNotBlank()) station.slogan else "$subtitleText • Wave Radio"
+                    val subtitleText = if (station.category.isNotBlank()) station.category else "AIR"
+                    val artistText = if (station.slogan.isNotBlank()) "🔴 LIVE • ${station.slogan}" else "🔴 LIVE • All India Radio (AIR)"
                     val metaBuilder = MediaMetadata.Builder()
                         .setTitle(station.name)
                         .setArtist(artistText)
                         .setSubtitle(subtitleText)
-                        .setAlbumTitle("Wave Radio Live")
+                        .setAlbumTitle("All India Radio Live")
+                        .setGenre(subtitleText)
                         .setArtworkUri(stationLogoUri)
 
                     val singleItem = MediaItem.Builder()

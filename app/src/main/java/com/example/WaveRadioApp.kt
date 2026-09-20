@@ -15,6 +15,11 @@ import coil.memory.MemoryCache
  */
 class WaveRadioApp : Application(), ImageLoaderFactory {
 
+    override fun onCreate() {
+        super.onCreate()
+        AppSessionManager.init(this)
+    }
+
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .components {

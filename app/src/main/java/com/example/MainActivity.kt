@@ -28,6 +28,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -66,6 +67,8 @@ class MainActivity : ComponentActivity() {
             MainViewModelFactory(applicationContext, repository)
         )[MainViewModel::class.java]
 
+        val shouldShowInitialSplash = AppSessionManager.shouldShowSplash(savedInstanceState)
+
         setContent {
             val fontScale by viewModel.fontSizeScale.collectAsState()
             val currentDensity = androidx.compose.ui.platform.LocalDensity.current
@@ -76,11 +79,17 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides customDensity) {
                 MyApplicationTheme(darkTheme = true, dynamicColor = false) {
-                    var showSplash by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+                    val hasSeenSplash by viewModel.hasSeenSplash.collectAsState()
+                    var splashDismissedInSession by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                    val showSplash = shouldShowInitialSplash && !hasSeenSplash && !splashDismissedInSession
+
                     Box(modifier = Modifier.fillMaxSize()) {
                         MainAppScreen(viewModel)
                         if (showSplash) {
-                            SplashScreen(onNavigateToMain = { showSplash = false })
+                            SplashScreen(onNavigateToMain = {
+                                splashDismissedInSession = true
+                                viewModel.markSplashSeen()
+                            })
                         }
                     }
                 }
@@ -177,11 +186,11 @@ fun MainAppScreen(viewModel: MainViewModel) {
 
                 val movingGradient = Brush.linearGradient(
                     colors = listOf(
-                        Color(0xFFFF007F), // Neon Pink
-                        Color(0xFF00F0FF), // Cyber Cyan
-                        Color(0xFF7000FF), // Neon Purple
-                        Color(0xFFFFD700), // Cyber Gold
-                        Color(0xFFFF007F)  // Seamless pink repeat
+                        CyberTheme.WaveOrange,
+                        CyberTheme.WavePink,
+                        CyberTheme.WavePurple,
+                        CyberTheme.WaveBlue,
+                        CyberTheme.WaveOrange
                     ),
                     start = Offset(gradientOffset, 0f),
                     end = Offset(gradientOffset + 300f, 300f),
@@ -277,7 +286,7 @@ fun MainAppScreen(viewModel: MainViewModel) {
                                     Icon(
                                         imageVector = icon,
                                         contentDescription = label,
-                                        tint = if (isSelected) accentColor else CyberTheme.TextMuted
+                                        tint = if (isSelected) CyberTheme.WaveOrange else CyberTheme.TextMuted
                                     )
                                 }
                             },
@@ -287,12 +296,12 @@ fun MainAppScreen(viewModel: MainViewModel) {
                                     fontSize = 10.sp,
                                     fontWeight = if (route == "player") FontWeight.ExtraBold else FontWeight.Bold,
                                     color = if (route == "player") {
-                                        if (isSelected) accentColor else Color.White
-                                    } else if (isSelected) accentColor else CyberTheme.TextMuted
+                                        if (isSelected) CyberTheme.WaveOrange else Color.White
+                                    } else if (isSelected) CyberTheme.WaveOrange else CyberTheme.TextMuted
                                 )
                             },
                             colors = NavigationBarItemDefaults.colors(
-                                indicatorColor = if (route == "player") Color.Transparent else accentColor.copy(alpha = 0.15f)
+                                indicatorColor = if (route == "player") Color.Transparent else CyberTheme.WaveOrange.copy(alpha = 0.18f)
                             )
                         )
                     }
@@ -304,7 +313,8 @@ fun MainAppScreen(viewModel: MainViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(CyberTheme.AppBackground),
+                .background(CyberTheme.AppBackground)
+                .clipToBounds(),
             contentAlignment = Alignment.TopCenter
         ) {
             // Screen Routing - Adaptive width constraint for all smartphones, foldables and tablets
@@ -314,6 +324,7 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 680.dp)
+                    .clipToBounds()
             ) {
                 composable("home") {
                     HomeScreen(
@@ -363,18 +374,12 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // Floating Mini Player overlay
-            // Shown on all views except home and full player
+            // Floating In-App Glassmorphism Media Player Card
+            // Shown across browsing views (stations, favorites, profile) when a channel is selected
+            // Hidden on "home" (where the integrated Now Playing panel is displayed) and "player"
             val isWebModeActive = playbackMode == PlaybackMode.WEB && (isWebActive || webMetadata.isPlaying)
             if (currentRoute != "player" && currentRoute != "home" && (currentStation != null || isWebModeActive)) {
                 val bottomOffset = innerPadding.calculateBottomPadding()
-                val displayName = if (isWebModeActive) webMetadata.title else currentStation?.name ?: ""
-                val displayCategory = if (isWebModeActive) "Web Stream • ${webMetadata.artist}" else currentStation?.category ?: ""
-                val displayImage = if (isWebModeActive) {
-                    webMetadata.artworkUrl.ifBlank { "https://lalit-op.github.io/harshu/radio/logo.png" }
-                } else {
-                    currentStation?.logo ?: ""
-                }
                 val isCurrentActivePlaying = if (isWebModeActive) webMetadata.isPlaying else isPlaying
 
                 Box(
@@ -384,117 +389,21 @@ fun MainAppScreen(viewModel: MainViewModel) {
                         .padding(bottom = bottomOffset + 6.dp, start = 12.dp, end = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 640.dp)
-                            .height(64.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(CyberTheme.getGlassBackground(glassStyle))
-                            .clickable {
-                                navigateToTab("player")
-                            }
-                    ) {
-                        // Animated seekbar progress line at top of mini player
-                        if (isCurrentActivePlaying) {
-                            val miniInfinite = rememberInfiniteTransition(label = "mini_player_seekbar")
-                            val miniLaserOffset by miniInfinite.animateFloat(
-                                initialValue = 0f,
-                                targetValue = 1f,
-                                animationSpec = infiniteRepeatable(
-                                    animation = tween(2200, easing = LinearEasing),
-                                    repeatMode = RepeatMode.Restart
-                                ),
-                                label = "miniLaserOffset"
-                            )
-                            Canvas(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.dp)
-                                    .align(Alignment.TopCenter)
-                            ) {
-                                val w = size.width
-                                val sweepX = miniLaserOffset * (w + 240f) - 120f
-                                drawRect(
-                                    brush = Brush.horizontalGradient(
-                                        colors = listOf(
-                                            accentColor.copy(alpha = 0.2f),
-                                            accentColor,
-                                            Color(0xFF00E5FF),
-                                            Color.White,
-                                            accentColor.copy(alpha = 0.2f)
-                                        ),
-                                        startX = sweepX - 120f,
-                                        endX = sweepX + 120f
-                                    )
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(LocalContext.current)
-                                .data(displayImage)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = displayName,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(10.dp)),
-                            contentScale = ContentScale.Crop
-                        )
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = displayName,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = displayCategory,
-                                fontSize = 11.sp,
-                                color = if (isWebModeActive) accentColor else CyberTheme.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { viewModel.togglePlayPause() },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(accentColor)
-                        ) {
-                            if (isLoading && !isWebModeActive) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (isCurrentActivePlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-                    }
+                    CompactGlassMediaPlayerCard(
+                        station = currentStation,
+                        isPlaying = isCurrentActivePlaying,
+                        isLoading = isLoading,
+                        onPlayPause = { viewModel.togglePlayPause() },
+                        onPrev = { viewModel.prevStation() },
+                        onNext = { viewModel.nextStation() },
+                        onClickCard = { navigateToTab("player") },
+                        webMetadataTitle = webMetadata.title,
+                        webMetadataArtist = webMetadata.artist,
+                        webMetadataArtwork = webMetadata.artworkUrl,
+                        isWebMode = isWebModeActive
+                    )
                 }
             }
-        }
 
         // Wave Radio Website Chooser Dialog
             if (showWebsiteChooser) {

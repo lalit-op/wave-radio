@@ -55,6 +55,18 @@ import com.example.ui.theme.CyberTheme
 import com.example.ui.theme.MyApplicationTheme
 
 class MainActivity : ComponentActivity() {
+    private var mainViewModel: MainViewModel? = null
+
+    override fun onResume() {
+        super.onResume()
+        mainViewModel?.syncPlaybackState()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        mainViewModel?.syncPlaybackState()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -66,6 +78,7 @@ class MainActivity : ComponentActivity() {
             this,
             MainViewModelFactory(applicationContext, repository)
         )[MainViewModel::class.java]
+        this.mainViewModel = viewModel
 
         val shouldShowInitialSplash = AppSessionManager.shouldShowSplash(savedInstanceState)
 

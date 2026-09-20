@@ -416,10 +416,14 @@ class MainViewModel(
                     })
 
                     // Synchronize state with current item if playing
-                    if (controller.isPlaying) {
-                        controller.currentMediaItem?.let { mediaItem ->
-                            val id = mediaItem.mediaId.toIntOrNull() ?: -1
-                            _currentStation.value = stations.value.find { it.id == id }
+                    val currentlyPlaying = controller.isPlaying
+                    _isPlaying.value = currentlyPlaying
+                    _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
+                    controller.currentMediaItem?.let { mediaItem ->
+                        val id = mediaItem.mediaId.toIntOrNull() ?: -1
+                        val matched = stations.value.find { it.id == id }
+                        if (matched != null) {
+                            _currentStation.value = matched
                         }
                     }
                 }
@@ -427,6 +431,25 @@ class MainViewModel(
                 e.printStackTrace()
             }
         }, ContextCompat.getMainExecutor(context))
+    }
+
+    fun syncPlaybackState() {
+        if (_playbackMode.value == PlaybackMode.WEB) {
+            _isPlaying.value = WebPlaybackManager.currentMetadata.value.isPlaying
+            return
+        }
+        mediaController?.let { controller ->
+            val playing = controller.isPlaying
+            _isPlaying.value = playing
+            _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
+            controller.currentMediaItem?.let { item ->
+                val id = item.mediaId.toIntOrNull() ?: -1
+                val matched = stations.value.find { it.id == id }
+                if (matched != null && _currentStation.value?.id != matched.id) {
+                    _currentStation.value = matched
+                }
+            }
+        }
     }
 
     fun playStation(station: Station) {
@@ -512,7 +535,7 @@ class MainViewModel(
                 }
                 controller.prepare()
                 controller.play()
-                _isPlaying.value = true
+                _isPlaying.value = controller.isPlaying || controller.playWhenReady
             } ?: run {
                 _isLoading.value = false
             }
@@ -536,14 +559,14 @@ class MainViewModel(
         mediaController?.let { controller ->
             if (controller.isPlaying) {
                 controller.pause()
-                _isPlaying.value = false
+                _isPlaying.value = controller.isPlaying
             } else {
                 val curr = _currentStation.value
                 if (curr != null) {
                     playStation(curr)
                 } else {
                     controller.play()
-                    _isPlaying.value = true
+                    _isPlaying.value = controller.isPlaying || controller.playWhenReady
                 }
             }
         } ?: run {
@@ -596,7 +619,7 @@ class MainViewModel(
 
     fun pauseNativePlayback() {
         mediaController?.pause()
-        _isPlaying.value = false
+        _isPlaying.value = mediaController?.isPlaying ?: false
     }
 
     fun toggleShuffle() {

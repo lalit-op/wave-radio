@@ -1158,14 +1158,14 @@ fun HomeScreen(
                                                     ),
                                                     shape = RoundedCornerShape(20.dp)
                                                 )
-                                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                                .padding(horizontal = 16.dp, vertical = 7.dp)
                                         ) {
                                             Text(
                                                 text = "WAVE RADIO",
-                                                fontSize = 16.5.sp,
+                                                fontSize = 19.sp,
                                                 fontWeight = FontWeight.Black,
                                                 style = androidx.compose.ui.text.TextStyle(brush = badgeTextBrush),
-                                                letterSpacing = 1.4.sp
+                                                letterSpacing = 1.5.sp
                                             )
                                         }
 

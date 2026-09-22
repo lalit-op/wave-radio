@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -28,6 +29,7 @@ import androidx.media3.session.SessionToken
 import com.example.R
 import com.example.data.Station
 import com.example.data.StationRepository
+import com.example.firebase.*
 import com.example.playback.PlaybackMode
 import com.example.playback.PlaybackService
 import com.example.playback.WebPlaybackManager
@@ -241,6 +243,25 @@ class MainViewModel(
     private val _userName = MutableStateFlow(sharedPreferences.getString("username", "User") ?: "User")
     val userName: StateFlow<String> = _userName.asStateFlow()
 
+    private val _userTagline = MutableStateFlow(
+        sharedPreferences.getString("user_tagline", "Neon Vibes") ?: "Neon Vibes"
+    )
+    val userTagline: StateFlow<String> = _userTagline.asStateFlow()
+
+    private val _liveSessionsCount = MutableStateFlow(
+        sharedPreferences.getInt(
+            "live_sessions_count",
+            sharedPreferences.getStringSet("streak_played_ids", null)?.size ?: 0
+        )
+    )
+    val liveSessionsCount: StateFlow<Int> = _liveSessionsCount.asStateFlow()
+
+    fun incrementLiveSessionsCount() {
+        val next = _liveSessionsCount.value + 1
+        _liveSessionsCount.value = next
+        sharedPreferences.edit().putInt("live_sessions_count", next).apply()
+    }
+
     // Splash Screen State: Controlled by AppSessionManager per application process/session
     private val _hasSeenSplash = MutableStateFlow(com.example.AppSessionManager.hasShownSplashInProcess)
     val hasSeenSplash: StateFlow<Boolean> = _hasSeenSplash.asStateFlow()
@@ -305,12 +326,160 @@ class MainViewModel(
     private var physicalBassBoost: BassBoost? = null
     private var audioFxSupported: Boolean = true
 
+    // Firebase Auth & Cloud Firestore Services
+    val authService = FirebaseAuthService(context, viewModelScope)
+    val firestoreService = FirestoreSyncService(context, viewModelScope)
+
+    val userAuthState: StateFlow<UserAuthState> = authService.authState
+    val firestoreSyncStatus: StateFlow<SyncStatus> = firestoreService.syncStatus
+
+    val isFirebaseConfigured: Boolean
+        get() = FirebaseManager.isConfigured()
+
+    fun getWebClientId(): String? = FirebaseManager.getWebClientId(context)
+    fun setCustomWebClientId(id: String?) = FirebaseManager.setCustomWebClientId(context, id)
+
     init {
         setupMediaController()
         registerAudioRouteListener()
         refreshAudioDevices(context)
         startListeningTimer()
         initWebPlayback()
+        initFirebaseAuthSync()
+    }
+
+    private fun initFirebaseAuthSync() {
+        viewModelScope.launch {
+            authService.authState.collect { state ->
+                when (state) {
+                    is UserAuthState.SignedIn -> {
+                        if (state.displayName.isNotBlank() && (_userName.value == "User" || _userName.value.isBlank())) {
+                            _userName.value = state.displayName
+                            sharedPreferences.edit().putString("username", state.displayName).apply()
+                        }
+                        syncWithFirestore(state.uid)
+                    }
+                    is UserAuthState.SignedOut -> {
+                        firestoreService.stopListening()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun triggerCloudSync() {
+        val authState = authService.authState.value
+        if (authState is UserAuthState.SignedIn) {
+            syncWithFirestore(authState.uid, forceUpload = true)
+        }
+    }
+
+    private fun syncWithFirestore(uid: String, forceUpload: Boolean = false) {
+        viewModelScope.launch {
+            val result = firestoreService.fetchUserData(uid)
+            val cloudData = result.getOrNull()
+
+            if (cloudData != null && !forceUpload) {
+                if (cloudData.displayName.isNotBlank()) {
+                    _userName.value = cloudData.displayName
+                    sharedPreferences.edit().putString("username", cloudData.displayName).apply()
+                }
+                if (cloudData.tagline.isNotBlank()) {
+                    _userTagline.value = cloudData.tagline
+                    sharedPreferences.edit().putString("user_tagline", cloudData.tagline).apply()
+                }
+                if (cloudData.avatarSeed.isNotBlank()) {
+                    _userAvatarSeed.value = cloudData.avatarSeed
+                    sharedPreferences.edit().putString("avatar_seed", cloudData.avatarSeed).apply()
+                }
+                if (cloudData.favorites.isNotEmpty()) {
+                    for (favId in cloudData.favorites) {
+                        repository.addFavorite(favId)
+                    }
+                }
+                if (cloudData.streakDays > _streakData.value.currentStreak) {
+                    _streakData.value = _streakData.value.copy(
+                        currentStreak = cloudData.streakDays,
+                        longestStreak = maxOf(_streakData.value.longestStreak, cloudData.longestStreakDays),
+                        totalListeningSeconds = maxOf(_streakData.value.totalListeningSeconds, cloudData.totalListeningSeconds)
+                    )
+                    saveStreakToPrefs(_streakData.value)
+                }
+            } else {
+                uploadLocalDataToCloud(uid)
+            }
+
+            // Real-time snapshot sync from Firestore
+            firestoreService.startListeningToUserData(uid) { updatedCloudData ->
+                if (updatedCloudData.displayName.isNotBlank() && updatedCloudData.displayName != _userName.value) {
+                    _userName.value = updatedCloudData.displayName
+                }
+                if (updatedCloudData.tagline.isNotBlank() && updatedCloudData.tagline != _userTagline.value) {
+                    _userTagline.value = updatedCloudData.tagline
+                }
+                if (updatedCloudData.avatarSeed.isNotBlank() && updatedCloudData.avatarSeed != _userAvatarSeed.value) {
+                    _userAvatarSeed.value = updatedCloudData.avatarSeed
+                }
+            }
+        }
+    }
+
+    fun uploadLocalDataToCloud(uid: String? = null) {
+        val targetUid = uid ?: (authService.authState.value as? UserAuthState.SignedIn)?.uid ?: return
+        viewModelScope.launch {
+            val favs = repository.favoriteStations.first()
+            val favIds = favs.map { it.id }
+            val streak = _streakData.value
+            val cloudData = CloudUserData(
+                uid = targetUid,
+                displayName = _userName.value,
+                tagline = _userTagline.value,
+                avatarSeed = _userAvatarSeed.value,
+                email = (authService.authState.value as? UserAuthState.SignedIn)?.email ?: "",
+                favorites = favIds,
+                streakDays = streak.currentStreak,
+                longestStreakDays = streak.longestStreak,
+                totalListeningSeconds = streak.totalListeningSeconds,
+                liveSessionsCount = _liveSessionsCount.value,
+                eqKnobs = _eqKnobs.value,
+                lastSyncedAt = System.currentTimeMillis()
+            )
+            firestoreService.saveUserData(cloudData)
+        }
+    }
+
+    fun signInWithGoogle(activity: Activity) {
+        viewModelScope.launch {
+            authService.signInWithGoogle(activity)
+        }
+    }
+
+    fun signInWithEmail(email: String, pass: String) {
+        viewModelScope.launch {
+            authService.signInWithEmail(email, pass)
+        }
+    }
+
+    fun signUpWithEmail(email: String, pass: String) {
+        viewModelScope.launch {
+            authService.signUpWithEmail(email, pass)
+        }
+    }
+
+    fun signInAnonymously() {
+        viewModelScope.launch {
+            authService.signInAnonymously()
+        }
+    }
+
+    fun signOut() {
+        firestoreService.stopListening()
+        authService.signOut()
+    }
+
+    fun clearAuthError() {
+        authService.clearError()
     }
 
     private fun initWebPlayback() {
@@ -460,6 +629,7 @@ class MainViewModel(
         _currentStation.value = station
         _playbackSessionSeconds.value = 0L
         sharedPreferences.edit().putInt("last_played_station_id", station.id).apply()
+        incrementLiveSessionsCount()
         _isLoading.value = true
         
         // Track played station in streak stats
@@ -662,6 +832,7 @@ class MainViewModel(
     fun toggleFavorite(stationId: Int) {
         viewModelScope.launch {
             repository.toggleFavorite(stationId)
+            uploadLocalDataToCloud()
         }
     }
 
@@ -816,13 +987,16 @@ class MainViewModel(
         applyEqualizerToPhysical()
     }
 
-    fun updateProfile(name: String, seed: String) {
+    fun updateProfile(name: String, seed: String, tagline: String = _userTagline.value) {
         _userName.value = name
         _userAvatarSeed.value = seed
+        _userTagline.value = tagline
         sharedPreferences.edit()
             .putString("username", name)
             .putString("avatar_seed", seed)
+            .putString("user_tagline", tagline)
             .apply()
+        uploadLocalDataToCloud()
     }
 
     private fun applyEqualizerToPhysical() {
@@ -832,6 +1006,7 @@ class MainViewModel(
 
     override fun onCleared() {
         try {
+            firestoreService.stopListening()
             physicalEq?.release()
             physicalBassBoost?.release()
         } catch (_: Exception) {}

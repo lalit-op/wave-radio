@@ -1283,25 +1283,37 @@ fun HomeScreen(
                         color = CyberTheme.WaveOrange
                     )
                 }
-                val categories = listOf("All Channels", "AIR", "Bollywood", "Hindi FM")
+                val categories = STATION_CATEGORIES_LIST
+                val activeCat by viewModel.activeCategory.collectAsState()
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(end = 24.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     itemsIndexed(categories) { _, cat ->
+                        val isSelected = activeCat == cat || (cat == "All Channels" && (activeCat == "All" || activeCat == "All Channels"))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(CyberTheme.CardBackground)
-                                .border(1.dp, Color(0x0EFFFFFF), RoundedCornerShape(16.dp))
+                                .background(if (isSelected) accentColor.copy(alpha = 0.2f) else CyberTheme.CardBackground)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) accentColor else Color(0x0EFFFFFF),
+                                    RoundedCornerShape(16.dp)
+                                )
                                 .clickable {
                                     viewModel.setActiveCategory(cat)
                                     onNavigateToStations()
                                 }
                                 .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .testTag("home_category_chip_${cat.lowercase().replace(" ", "_")}")
                         ) {
-                            Text(text = cat, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text(
+                                text = cat,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (isSelected) accentColor else Color.White
+                            )
                         }
                     }
                 }
@@ -3662,6 +3674,9 @@ fun getAvatarOptionForSeed(seed: String): AvatarOption {
 }
 
 fun getAvatarUrlForSeed(seed: String, size: Int = 128): String {
+    if (seed.startsWith("file:") || seed.startsWith("content:") || seed.startsWith("http:") || seed.startsWith("https:")) {
+        return seed
+    }
     val option = getAvatarOptionForSeed(seed)
     return "https://api.dicebear.com/7.x/${option.style}/png?seed=${option.seed}&size=$size&backgroundColor=transparent"
 }

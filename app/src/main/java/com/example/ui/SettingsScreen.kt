@@ -1179,6 +1179,17 @@ private fun AccountSettingsGroup(
                 }
             }
         }
+
+        HorizontalDivider(
+            color = Color(0x18FFFFFF),
+            thickness = 1.dp
+        )
+
+        // Firebase Cloud Auth & Firestore Database Sync
+        FirebaseAuthCard(
+            viewModel = viewModel,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

@@ -26,15 +26,31 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import com.example.R
+import com.example.data.AkashvaniSyncService
 import com.example.data.Station
 import com.example.data.StationRepository
+import com.example.data.StationSyncDiagnostics
+import com.example.data.StreamStatus
 import com.example.firebase.*
 import com.example.playback.PlaybackMode
 import com.example.playback.PlaybackService
 import com.example.playback.WebPlaybackManager
 import com.example.playback.WebSongMetadata
+import com.example.scanner.ConcurrencyProfile
+import com.example.scanner.ExportFilter
+import com.example.scanner.ExportFormat
+import com.example.scanner.RadioHealthScannerEngine
+import com.example.scanner.ScanMode
+import com.example.scanner.ScanTarget
+import com.example.scanner.ScannerDashboardState
+import com.example.scanner.ScheduleInterval
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +58,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class AudioOutputDevice(
@@ -110,52 +127,122 @@ class MainViewModel(
     private val _currentStation = MutableStateFlow<Station?>(null)
     val currentStation: StateFlow<Station?> = _currentStation.asStateFlow()
 
-    // Stations lists
+    // Stations lists & live sync diagnostics
     val stations: StateFlow<List<Station>> = repository.stations
     val favoriteStations = repository.favoriteStations
     val recentlyPlayedStations = repository.recentlyPlayedStations
+    val syncDiagnostics: StateFlow<StationSyncDiagnostics> = repository.diagnostics
+
+    // Intelligent Silent Radio Health Scanner (completely independent of main radio player)
+    private val healthScanner = RadioHealthScannerEngine(context, repository)
+    val scannerState: StateFlow<ScannerDashboardState> = healthScanner.state
+
+    // Playback recovery & Akashvani sync jobs
+    private var playbackJob: Job? = null
+    private var playbackTimeoutJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeAttemptStationId: Int = -1
+    private var activeCandidateUrls: List<String> = emptyList()
+    private var activeCandidateIndex: Int = 0
+    private var airRefreshedForAttempt: Boolean = false
+    private var recoveryRetryCount: Int = 0
+    private var networkLostDuringPlayback: Boolean = false
 
     // Search and Filters
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _activeCategory = MutableStateFlow("All Channels")
+    private val _activeCategory = MutableStateFlow("All Stations")
     val activeCategory: StateFlow<String> = _activeCategory.asStateFlow()
 
-    // Filtered Stations
+    // Filtered Stations (optimized for 1,600+ stations, supports all categories + Favourites + Recently Played)
     val filteredStations: StateFlow<List<Station>> = combine(
         stations,
+        favoriteStations,
+        recentlyPlayedStations,
         _searchQuery,
         _activeCategory
-    ) { allStations, query, category ->
-        allStations.filter { station ->
+    ) { allStations, favs, recents, query, category ->
+        val baseList = when (category) {
+            "Favourites", "Favorites" -> favs
+            "Recently Played" -> recents
+            else -> allStations
+        }
+        val trimmedQuery = query.trim()
+        baseList.filter { station ->
+            val cat = station.category
+            val lang = station.language
+            val name = station.name
+            val loc = station.location
             val matchesCategory = when (category) {
-                "All", "All Channels" -> true
-                "AIR" -> station.category.equals("AIR", ignoreCase = true) || station.category.contains("All India", ignoreCase = true)
-                "Bollywood" -> station.category.contains("Bollywood", ignoreCase = true)
-                "Hindi FM" -> station.category.contains("Hindi", ignoreCase = true)
-                "Classics & Evergreen" -> station.category.contains("Classic", ignoreCase = true) || station.category.contains("Evergreen", ignoreCase = true)
-                "Bhakti" -> station.category.contains("Bhakt", ignoreCase = true)
-                "Punjabi" -> station.category.contains("Punjabi", ignoreCase = true)
-                "Tamil" -> station.category.contains("Tamil", ignoreCase = true)
-                "Malayalam" -> station.category.contains("Malayalam", ignoreCase = true)
-                "Telugu" -> station.category.contains("Telugu", ignoreCase = true)
-                "Kannada" -> station.category.contains("Kannada", ignoreCase = true)
-                "Bangla" -> station.category.contains("Bangla", ignoreCase = true) || station.category.contains("Bengali", ignoreCase = true)
-                "Gujarati" -> station.category.contains("Gujarati", ignoreCase = true)
-                "Marathi" -> station.category.contains("Marathi", ignoreCase = true)
-                "North East" -> station.category.contains("North East", ignoreCase = true)
-                "English" -> station.category.contains("English", ignoreCase = true)
-                "News & Talk" -> station.category.contains("News", ignoreCase = true)
-                "Artist Specials" -> station.category.contains("Artist", ignoreCase = true)
-                "Community" -> station.category.contains("Community", ignoreCase = true)
-                else -> station.category.equals(category, ignoreCase = true) || station.category.contains(category, ignoreCase = true)
+                "All", "All Channels", "All Stations", "Favourites", "Favorites", "Recently Played" -> true
+                "AIR", "All India Radio" -> station.isDynamicAir ||
+                    cat.equals("AIR", ignoreCase = true) ||
+                    cat.contains("All India", ignoreCase = true) ||
+                    name.contains("Akashvani", ignoreCase = true)
+                "Music" -> !cat.contains("News", ignoreCase = true) && !cat.contains("Talk", ignoreCase = true)
+                "FM Radio" -> name.contains("FM", ignoreCase = true) ||
+                    cat.contains("FM", ignoreCase = true) ||
+                    station.slogan.contains("FM", ignoreCase = true)
+                "Bollywood" -> cat.contains("Bollywood", ignoreCase = true) ||
+                    name.contains("Bollywood", ignoreCase = true)
+                "Hindi", "Hindi FM" -> cat.contains("Hindi", ignoreCase = true) ||
+                    lang.contains("Hindi", ignoreCase = true) ||
+                    cat.contains("Bollywood", ignoreCase = true)
+                "Regional Radio" -> cat.equals("Regional Radio", ignoreCase = true) ||
+                    listOf("Tamil", "Telugu", "Malayalam", "Marathi", "Bengali", "Bangla", "Gujarati", "Kannada", "Bhojpuri", "North East", "Assamese", "Odia")
+                        .any { r -> cat.contains(r, ignoreCase = true) || lang.contains(r, ignoreCase = true) }
+                "Retro Music", "Classics & Evergreen" -> cat.contains("Retro", ignoreCase = true) ||
+                    cat.contains("Classic", ignoreCase = true) ||
+                    cat.contains("Evergreen", ignoreCase = true) ||
+                    name.contains("Retro", ignoreCase = true) ||
+                    name.contains("90s", ignoreCase = true) ||
+                    name.contains("80s", ignoreCase = true) ||
+                    name.contains("70s", ignoreCase = true) ||
+                    name.contains("Old", ignoreCase = true)
+                "Devotional", "Bhakti" -> cat.contains("Devotional", ignoreCase = true) ||
+                    cat.contains("Bhakt", ignoreCase = true) ||
+                    name.contains("Bhakti", ignoreCase = true) ||
+                    name.contains("Gurbani", ignoreCase = true) ||
+                    name.contains("Shabad", ignoreCase = true)
+                "Classical" -> cat.contains("Classical", ignoreCase = true) ||
+                    name.contains("Classical", ignoreCase = true) ||
+                    name.contains("Raagam", ignoreCase = true) ||
+                    name.contains("Carnatic", ignoreCase = true) ||
+                    name.contains("Hindustani", ignoreCase = true) ||
+                    name.contains("Ghazal", ignoreCase = true)
+                "Punjabi" -> cat.contains("Punjabi", ignoreCase = true) || lang.contains("Punjabi", ignoreCase = true)
+                "Tamil" -> cat.contains("Tamil", ignoreCase = true) || lang.contains("Tamil", ignoreCase = true)
+                "Malayalam" -> cat.contains("Malayalam", ignoreCase = true) || lang.contains("Malayalam", ignoreCase = true)
+                "Telugu" -> cat.contains("Telugu", ignoreCase = true) || lang.contains("Telugu", ignoreCase = true)
+                "Kannada" -> cat.contains("Kannada", ignoreCase = true) || lang.contains("Kannada", ignoreCase = true)
+                "Bengali", "Bangla" -> cat.contains("Bangla", ignoreCase = true) ||
+                    cat.contains("Bengali", ignoreCase = true) ||
+                    lang.contains("Bengali", ignoreCase = true)
+                "Gujarati" -> cat.contains("Gujarati", ignoreCase = true) || lang.contains("Gujarati", ignoreCase = true)
+                "Marathi" -> cat.contains("Marathi", ignoreCase = true) || lang.contains("Marathi", ignoreCase = true)
+                "Bhojpuri" -> cat.contains("Bhojpuri", ignoreCase = true) ||
+                    lang.contains("Bhojpuri", ignoreCase = true) ||
+                    name.contains("Bhojpuri", ignoreCase = true)
+                "North East" -> cat.contains("North East", ignoreCase = true) || lang.contains("North East", ignoreCase = true)
+                "English" -> cat.contains("English", ignoreCase = true) || lang.contains("English", ignoreCase = true)
+                "International" -> cat.contains("International", ignoreCase = true) ||
+                    cat.contains("English", ignoreCase = true) ||
+                    name.contains("BBC", ignoreCase = true) ||
+                    name.contains("International", ignoreCase = true) ||
+                    (!loc.contains("India", ignoreCase = true) && loc.isNotBlank())
+                "News", "News & Talk" -> cat.contains("News", ignoreCase = true) ||
+                    name.contains("News", ignoreCase = true)
+                "Artist Radio", "Artist Specials" -> cat.contains("Artist", ignoreCase = true)
+                "Community Radio", "Community" -> cat.contains("Community", ignoreCase = true)
+                else -> cat.equals(category, ignoreCase = true) || cat.contains(category, ignoreCase = true)
             }
-            val matchesSearch = query.isEmpty() ||
-                    station.name.contains(query, ignoreCase = true) ||
-                    station.slogan.contains(query, ignoreCase = true) ||
-                    station.category.contains(query, ignoreCase = true) ||
-                    station.location.contains(query, ignoreCase = true)
+            val matchesSearch = trimmedQuery.isEmpty() ||
+                name.contains(trimmedQuery, ignoreCase = true) ||
+                lang.contains(trimmedQuery, ignoreCase = true) ||
+                cat.contains(trimmedQuery, ignoreCase = true) ||
+                loc.contains(trimmedQuery, ignoreCase = true) ||
+                station.slogan.contains(trimmedQuery, ignoreCase = true)
             matchesCategory && matchesSearch
         }
     }.stateIn(
@@ -337,15 +424,150 @@ class MainViewModel(
         get() = FirebaseManager.isConfigured()
 
     fun getWebClientId(): String? = FirebaseManager.getWebClientId(context)
-    fun setCustomWebClientId(id: String?) = FirebaseManager.setCustomWebClientId(context, id)
 
     init {
         setupMediaController()
         registerAudioRouteListener()
+        registerNetworkRecoveryListener()
         refreshAudioDevices(context)
         startListeningTimer()
         initWebPlayback()
         initFirebaseAuthSync()
+        startPeriodicAkashvaniSync()
+    }
+
+    private fun startPeriodicAkashvaniSync() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(AkashvaniSyncService.REFRESH_INTERVAL_MS)
+                repository.syncAkashvani(force = true)
+            }
+        }
+    }
+
+    fun onAppForegrounded() {
+        if (repository.isAkashvaniStale()) {
+            viewModelScope.launch {
+                repository.syncAkashvani(force = true)
+            }
+        }
+        healthScanner.checkScheduledScanOnForeground()
+    }
+
+    fun refreshAkashvaniNow() {
+        viewModelScope.launch {
+            repository.syncAkashvani(force = true)
+        }
+    }
+
+    fun verifyStationBatch(batchSize: Int = 25) {
+        viewModelScope.launch {
+            repository.runBatchVerification(batchSize)
+        }
+    }
+
+    // ============================================================
+    //  INTELLIGENT RADIO HEALTH SCANNER CONTROLS
+    // ============================================================
+    fun startHealthScan(
+        mode: ScanMode? = null,
+        target: ScanTarget? = null,
+        category: String? = null,
+        selectedStationIds: Set<Int> = emptySet()
+    ) {
+        healthScanner.startScan(
+            overrideMode = mode,
+            overrideTarget = target,
+            overrideCategory = category,
+            selectedStationIds = selectedStationIds
+        )
+    }
+
+    fun pauseHealthScan() {
+        healthScanner.pauseScan()
+    }
+
+    fun resumeHealthScan() {
+        healthScanner.resumeScan()
+    }
+
+    fun stopHealthScan() {
+        healthScanner.stopScan()
+    }
+
+    fun retryFailedHealthScan() {
+        healthScanner.retryFailedStations()
+    }
+
+    fun clearHealthScanHistory() {
+        healthScanner.clearScanHistory()
+    }
+
+    fun setScannerMode(mode: ScanMode) {
+        healthScanner.updateSettings { it.copy(mode = mode) }
+    }
+
+    fun setScannerCustomDuration(seconds: Int) {
+        healthScanner.updateSettings { it.copy(customDurationSeconds = seconds.coerceIn(15, 300)) }
+    }
+
+    fun setScannerTarget(target: ScanTarget) {
+        healthScanner.updateSettings { it.copy(target = target) }
+    }
+
+    fun setScannerCategory(category: String) {
+        healthScanner.updateSettings { it.copy(selectedCategory = category) }
+    }
+
+    fun setScannerConcurrency(profile: ConcurrencyProfile) {
+        healthScanner.updateSettings { it.copy(concurrencyProfile = profile) }
+    }
+
+    fun setScannerSchedule(interval: ScheduleInterval) {
+        healthScanner.updateSettings { it.copy(scheduleInterval = interval) }
+    }
+
+    fun setScannerWifiOnly(enabled: Boolean) {
+        healthScanner.updateSettings { it.copy(wifiOnly = enabled) }
+    }
+
+    fun buildHealthExportContent(format: ExportFormat, filter: ExportFilter): String {
+        return healthScanner.buildExportContent(format, filter)
+    }
+
+    private fun registerNetworkRecoveryListener() {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    if (_isPlaying.value || _isLoading.value) {
+                        networkLostDuringPlayback = true
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    if (repository.isAkashvaniStale()) {
+                        viewModelScope.launch { repository.syncAkashvani(force = true) }
+                    }
+                    if (networkLostDuringPlayback) {
+                        networkLostDuringPlayback = false
+                        val station = _currentStation.value
+                        if (station != null && _playbackMode.value == PlaybackMode.NATIVE) {
+                            viewModelScope.launch(Dispatchers.Main) {
+                                playStation(station)
+                            }
+                        }
+                    }
+                }
+            }
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            networkCallback = callback
+        } catch (e: Exception) {
+            Log.d("MainViewModel", "Network callback registration skipped: ${e.message}")
+        }
     }
 
     private fun initFirebaseAuthSync() {
@@ -455,27 +677,14 @@ class MainViewModel(
         }
     }
 
-    fun signInWithEmail(email: String, pass: String) {
-        viewModelScope.launch {
-            authService.signInWithEmail(email, pass)
-        }
-    }
-
-    fun signUpWithEmail(email: String, pass: String) {
-        viewModelScope.launch {
-            authService.signUpWithEmail(email, pass)
-        }
-    }
-
-    fun signInAnonymously() {
-        viewModelScope.launch {
-            authService.signInAnonymously()
-        }
+    fun attemptAutoSignIn(activity: Activity) {
+        authService.attemptAutoSignIn(activity)
     }
 
     fun signOut() {
-        firestoreService.stopListening()
-        authService.signOut()
+        authService.signOut(beforeSignOut = {
+            firestoreService.stopListening()
+        })
     }
 
     fun clearAuthError() {
@@ -549,18 +758,57 @@ class MainViewModel(
                     controller.addListener(object : Player.Listener {
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
                             _isPlaying.value = isPlaying
+                            if (isPlaying) {
+                                playbackTimeoutJob?.cancel()
+                                _isLoading.value = false
+                                _playbackErrorMessage.value = null
+                                val active = _currentStation.value
+                                if (active != null) {
+                                    val usedUrl = activeCandidateUrls.getOrNull(activeCandidateIndex)
+                                    val promoted = usedUrl != null && !usedUrl.equals(active.url, ignoreCase = true)
+                                    val reorderedAlts = if (promoted && usedUrl != null) {
+                                        activeCandidateUrls.filterNot { it == usedUrl }
+                                    } else {
+                                        null
+                                    }
+                                    repository.updateStationStatus(
+                                        stationId = active.id,
+                                        status = StreamStatus.VERIFIED_WORKING,
+                                        note = if (promoted) {
+                                            "Repaired & live audio decoded via alternate stream"
+                                        } else {
+                                            "Verified live audio playback"
+                                        },
+                                        verifiedAt = System.currentTimeMillis(),
+                                        promotedUrl = if (promoted) usedUrl else null,
+                                        updatedAlternates = reorderedAlts,
+                                        repaired = promoted
+                                    )
+                                    repository.getStationById(active.id)?.let { updated ->
+                                        _currentStation.value = updated
+                                    }
+                                }
+                            }
                         }
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             _isLoading.value = playbackState == Player.STATE_BUFFERING
+                            if (playbackState == Player.STATE_READY) {
+                                playbackTimeoutJob?.cancel()
+                            }
                         }
 
                         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                             mediaItem?.let { item ->
                                 val id = item.mediaId.toIntOrNull() ?: -1
-                                val found = stations.value.find { it.id == id }
+                                val found = repository.getStationById(id)
                                 if (found != null && found.id != _currentStation.value?.id) {
                                     _currentStation.value = found
+                                    activeAttemptStationId = found.id
+                                    activeCandidateUrls = found.allCandidateUrls()
+                                    activeCandidateIndex = 0
+                                    airRefreshedForAttempt = false
+                                    recoveryRetryCount = 0
                                     sharedPreferences.edit().putInt("last_played_station_id", found.id).apply()
                                     val currentStreakObj = _streakData.value
                                     val updatedPlayedSet = currentStreakObj.playedStationIds + found.id
@@ -577,10 +825,13 @@ class MainViewModel(
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
+                            playbackTimeoutJob?.cancel()
                             _isPlaying.value = false
-                            _isLoading.value = false
-                            val stationName = _currentStation.value?.name ?: "Radio station"
-                            _playbackErrorMessage.value = "$stationName stream is currently unavailable. Try another channel."
+                            handlePlaybackFailure(
+                                reason = error.localizedMessage ?: "Stream error (${error.errorCodeName})",
+                                isUnsupportedFormat = error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                            )
                         }
                     })
 
@@ -590,7 +841,7 @@ class MainViewModel(
                     _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
                     controller.currentMediaItem?.let { mediaItem ->
                         val id = mediaItem.mediaId.toIntOrNull() ?: -1
-                        val matched = stations.value.find { it.id == id }
+                        val matched = repository.getStationById(id)
                         if (matched != null) {
                             _currentStation.value = matched
                         }
@@ -613,7 +864,7 @@ class MainViewModel(
             _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
             controller.currentMediaItem?.let { item ->
                 val id = item.mediaId.toIntOrNull() ?: -1
-                val matched = stations.value.find { it.id == id }
+                val matched = repository.getStationById(id)
                 if (matched != null && _currentStation.value?.id != matched.id) {
                     _currentStation.value = matched
                 }
@@ -621,20 +872,109 @@ class MainViewModel(
         }
     }
 
+    /**
+     * Intelligent playback recovery:
+     * 1. Tries remaining alternative URLs for the station (bounded).
+     * 2. For dynamic AIR stations, immediately refreshes Akashvani GitHub JSON once and retries with the latest URL.
+     * 3. Never enters infinite retry loops; marks station temporarily unavailable while preserving it.
+     */
+    private fun handlePlaybackFailure(reason: String, isUnsupportedFormat: Boolean = false) {
+        val station = _currentStation.value ?: run {
+            _isLoading.value = false
+            return
+        }
+
+        // Step A: Try next alternative URL if available and within bounded retry limit
+        if (activeAttemptStationId == station.id &&
+            activeCandidateIndex + 1 < activeCandidateUrls.size &&
+            recoveryRetryCount < MAX_RECOVERY_RETRIES
+        ) {
+            activeCandidateIndex++
+            recoveryRetryCount++
+            val nextUrl = activeCandidateUrls[activeCandidateIndex]
+            Log.i("MainViewModel", "Switching ${station.name} to alternate stream #${activeCandidateIndex + 1}")
+            _playbackErrorMessage.value = "Primary stream failed, switching to alternate source..."
+            _isLoading.value = true
+            startStreamUrl(station, nextUrl)
+            return
+        }
+
+        // Step B: For dynamic AIR stations, force-refresh Akashvani upstream JSON once & retry
+        if (station.isDynamicAir && !airRefreshedForAttempt && recoveryRetryCount < MAX_RECOVERY_RETRIES) {
+            airRefreshedForAttempt = true
+            recoveryRetryCount++
+            _isLoading.value = true
+            _playbackErrorMessage.value = "Refreshing live All India Radio stream URL..."
+            playbackJob?.cancel()
+            playbackJob = viewModelScope.launch {
+                repository.syncAkashvani(force = true)
+                val refreshed = repository.getStationById(station.id)
+                if (refreshed != null) {
+                    _currentStation.value = refreshed
+                    val newCandidates = refreshed.allCandidateUrls()
+                        .filterNot { candidate -> activeCandidateUrls.any { it.equals(candidate, ignoreCase = true) } }
+                    if (newCandidates.isNotEmpty()) {
+                        activeCandidateUrls = activeCandidateUrls + newCandidates
+                        activeCandidateIndex = activeCandidateUrls.indexOf(newCandidates.first())
+                        startStreamUrl(refreshed, newCandidates.first())
+                        return@launch
+                    }
+                }
+                finalizePlaybackFailure(station, reason, isUnsupportedFormat)
+            }
+            return
+        }
+
+        // Step C: All available URLs exhausted -> mark temporarily unavailable & keep station for future recovery
+        finalizePlaybackFailure(station, reason, isUnsupportedFormat)
+    }
+
+    private fun finalizePlaybackFailure(station: Station, reason: String, isUnsupportedFormat: Boolean) {
+        _isPlaying.value = false
+        _isLoading.value = false
+        val finalStatus = if (isUnsupportedFormat) StreamStatus.UNSUPPORTED else StreamStatus.TEMPORARILY_UNAVAILABLE
+        repository.updateStationStatus(
+            stationId = station.id,
+            status = finalStatus,
+            note = reason.take(100)
+        )
+        repository.getStationById(station.id)?.let { _currentStation.value = it }
+        _playbackErrorMessage.value = if (isUnsupportedFormat) {
+            "${station.name} uses an unsupported audio format."
+        } else {
+            "${station.name} is temporarily unavailable. Saved for future recovery."
+        }
+    }
+
     fun playStation(station: Station) {
+        playbackJob?.cancel()
+        playbackTimeoutJob?.cancel()
         _playbackErrorMessage.value = null
         _playbackMode.value = PlaybackMode.NATIVE
         WebPlaybackManager.stopWebPlayback(context)
 
-        _currentStation.value = station
+        val latestStation = repository.getStationById(station.id) ?: station
+        _currentStation.value = latestStation
         _playbackSessionSeconds.value = 0L
-        sharedPreferences.edit().putInt("last_played_station_id", station.id).apply()
+        sharedPreferences.edit().putInt("last_played_station_id", latestStation.id).apply()
         incrementLiveSessionsCount()
         _isLoading.value = true
-        
+
+        activeAttemptStationId = latestStation.id
+        activeCandidateUrls = latestStation.allCandidateUrls()
+        activeCandidateIndex = 0
+        airRefreshedForAttempt = false
+        recoveryRetryCount = 0
+
+        repository.updateStationStatus(
+            stationId = latestStation.id,
+            status = StreamStatus.CONNECTING,
+            note = "Connecting..."
+        )
+
         // Track played station in streak stats
         val currentStreakObj = _streakData.value
-        val updatedPlayedSet = currentStreakObj.playedStationIds + station.id
+        val updatedPlayedSet = currentStreakObj.playedStationIds + latestStation.id
         _streakData.value = currentStreakObj.copy(
             playedStationIds = updatedPlayedSet,
             todayListeningSeconds = currentStreakObj.todayListeningSeconds.coerceAtLeast(10L)
@@ -642,74 +982,121 @@ class MainViewModel(
         saveStreakToPrefs(_streakData.value)
 
         viewModelScope.launch {
-            repository.addRecent(station.id)
+            repository.addRecent(latestStation.id)
         }
 
-        viewModelScope.launch {
+        playbackJob = viewModelScope.launch {
+            var target = latestStation
+            // Step 2 of intelligent recovery: if dynamic AIR station & cache is stale, refresh before playback
+            if (target.isDynamicAir && repository.isAkashvaniStale()) {
+                airRefreshedForAttempt = true
+                repository.syncAkashvani(force = true)
+                target = repository.getStationById(target.id) ?: target
+                _currentStation.value = target
+                activeCandidateUrls = target.allCandidateUrls()
+                activeCandidateIndex = 0
+            }
+
+            val firstUrl = activeCandidateUrls.firstOrNull() ?: target.url
+            startStreamUrl(target, firstUrl)
+        }
+    }
+
+    private fun startStreamUrl(station: Station, rawUrl: String) {
+        playbackJob?.cancel()
+        playbackTimeoutJob?.cancel()
+
+        playbackJob = viewModelScope.launch {
             var attempts = 0
             while (mediaController == null && attempts < 30) {
                 delay(100)
                 attempts++
             }
 
-            mediaController?.let { controller ->
-                val list = if (stations.value.isNotEmpty()) stations.value else filteredStations.value
-                val defaultLogoUri = android.net.Uri.parse("android.resource://${context.packageName}/${R.drawable.ic_notification_app_logo}")
-                if (list.isNotEmpty() && list.any { it.id == station.id }) {
-                    val mediaItems = list.map { s ->
-                        val stationLogoUri = if (s.logo.isNotBlank()) {
-                            android.net.Uri.parse(s.logo)
-                        } else {
-                            defaultLogoUri
-                        }
-                        val subtitleText = if (s.category.isNotBlank()) s.category else "AIR"
-                        val artistText = if (s.slogan.isNotBlank()) "🔴 LIVE • ${s.slogan}" else "🔴 LIVE • All India Radio (AIR)"
-                        val metaBuilder = MediaMetadata.Builder()
-                            .setTitle(s.name)
-                            .setArtist(artistText)
-                            .setSubtitle(subtitleText)
-                            .setAlbumTitle("All India Radio Live")
-                            .setGenre(subtitleText)
-                            .setArtworkUri(stationLogoUri)
-
-                        MediaItem.Builder()
-                            .setMediaId(s.id.toString())
-                            .setUri(s.url)
-                            .setMediaMetadata(metaBuilder.build())
-                            .build()
-                    }
-                    val targetIndex = list.indexOfFirst { it.id == station.id }.coerceAtLeast(0)
-                    controller.setMediaItems(mediaItems, targetIndex, 0L)
-                } else {
-                    val stationLogoUri = if (station.logo.isNotBlank()) {
-                        android.net.Uri.parse(station.logo)
-                    } else {
-                        defaultLogoUri
-                    }
-                    val subtitleText = if (station.category.isNotBlank()) station.category else "AIR"
-                    val artistText = if (station.slogan.isNotBlank()) "🔴 LIVE • ${station.slogan}" else "🔴 LIVE • All India Radio (AIR)"
-                    val metaBuilder = MediaMetadata.Builder()
-                        .setTitle(station.name)
-                        .setArtist(artistText)
-                        .setSubtitle(subtitleText)
-                        .setAlbumTitle("All India Radio Live")
-                        .setGenre(subtitleText)
-                        .setArtworkUri(stationLogoUri)
-
-                    val singleItem = MediaItem.Builder()
-                        .setMediaId(station.id.toString())
-                        .setUri(station.url)
-                        .setMediaMetadata(metaBuilder.build())
-                        .build()
-                    controller.setMediaItem(singleItem)
-                }
-                controller.prepare()
-                controller.play()
-                _isPlaying.value = controller.isPlaying || controller.playWhenReady
-            } ?: run {
+            val controller = mediaController ?: run {
                 _isLoading.value = false
+                _playbackErrorMessage.value = "Audio engine unavailable. Please try again."
+                return@launch
+            }
+
+            // Resolve .pls / .m3u playlists transparently before handing to ExoPlayer
+            val playableUrl = try {
+                repository.resolvePlayableUrl(rawUrl)
+            } catch (_: Exception) {
+                rawUrl
+            }
+
+            val defaultLogoUri = android.net.Uri.parse("android.resource://${context.packageName}/${R.drawable.ic_notification_app_logo}")
+            val sourceList = filteredStations.value.ifEmpty { stations.value }
+            val currentIdx = sourceList.indexOfFirst { it.id == station.id }
+
+            // Use a compact window of nearby stations (max 21 items) to prevent Binder TransactionTooLargeException
+            // on large 1,600+ station databases while keeping lock-screen Next/Prev controls smooth.
+            if (currentIdx >= 0 && sourceList.isNotEmpty()) {
+                val windowRadius = 10
+                val startIdx = (currentIdx - windowRadius).coerceAtLeast(0)
+                val endIdx = (currentIdx + windowRadius).coerceAtMost(sourceList.lastIndex)
+                val windowStations = sourceList.subList(startIdx, endIdx + 1)
+                val mediaItems = windowStations.map { s ->
+                    val effectiveUrl = if (s.id == station.id) playableUrl else s.url
+                    buildMediaItem(s, effectiveUrl, defaultLogoUri)
+                }
+                val targetIndexInWindow = currentIdx - startIdx
+                controller.setMediaItems(mediaItems, targetIndexInWindow, 0L)
+            } else {
+                controller.setMediaItem(buildMediaItem(station, playableUrl, defaultLogoUri))
+            }
+
+            controller.prepare()
+            controller.play()
+            _isPlaying.value = controller.isPlaying || controller.playWhenReady
+
+            // Bounded playback timeout guard (15s) to detect stalled streams and trigger recovery
+            playbackTimeoutJob = viewModelScope.launch {
+                delay(PLAYBACK_TIMEOUT_MS)
+                val ctrl = mediaController
+                if (_currentStation.value?.id == station.id &&
+                    ctrl != null &&
+                    !ctrl.isPlaying &&
+                    ctrl.playbackState != Player.STATE_READY
+                ) {
+                    handlePlaybackFailure("Connection timeout (15s)")
+                }
             }
         }
+    }
+
+    private fun buildMediaItem(station: Station, streamUrl: String, defaultLogoUri: android.net.Uri): MediaItem {
+        val stationLogoUri = if (station.logo.isNotBlank()) {
+            android.net.Uri.parse(station.logo)
+        } else {
+            defaultLogoUri
+        }
+        val subtitleText = station.category.ifBlank { "Radio" }
+        val artistText = if (station.slogan.isNotBlank()) {
+            "LIVE • ${station.slogan}"
+        } else {
+            "LIVE • $subtitleText"
+        }
+        val meta = MediaMetadata.Builder()
+            .setTitle(station.name)
+            .setArtist(artistText)
+            .setSubtitle(subtitleText)
+            .setAlbumTitle("Wave Radio Live")
+            .setGenre(subtitleText)
+            .setArtworkUri(stationLogoUri)
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(station.id.toString())
+            .setUri(streamUrl)
+            .setMediaMetadata(meta)
+            .build()
+    }
+
+    private companion object {
+        const val MAX_RECOVERY_RETRIES = 4
+        const val PLAYBACK_TIMEOUT_MS = 15_000L
     }
 
     fun togglePlayPause() {
@@ -1006,7 +1393,18 @@ class MainViewModel(
 
     override fun onCleared() {
         try {
+            if (healthScanner.state.value.isRunning) {
+                healthScanner.pauseScan()
+            }
+            playbackJob?.cancel()
+            playbackTimeoutJob?.cancel()
+            networkCallback?.let { cb ->
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            }
+            networkCallback = null
             firestoreService.stopListening()
+            authService.cleanup()
             physicalEq?.release()
             physicalBassBoost?.release()
         } catch (_: Exception) {}

@@ -1,0 +1,93 @@
+{
+  "entities": {
+    "CloudUserData": {
+      "title": "CloudUserData",
+      "description": "Per-user Wave Radio profile, saved favorite station IDs, listening streaks, and equalizer preferences synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Authenticated Firebase user UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown in profile and settings."
+        },
+        "tagline": {
+          "type": "string",
+          "description": "User profile tagline."
+        },
+        "avatarSeed": {
+          "type": "string",
+          "description": "Seed string or identifier for the user's avatar."
+        },
+        "email": {
+          "type": "string",
+          "description": "User account email address (PII, restricted to owner only)."
+        },
+        "favorites": {
+          "type": "array",
+          "description": "Bounded list of saved favorite radio station integer IDs (max 500)."
+        },
+        "streakDays": {
+          "type": "integer",
+          "description": "Current daily listening streak in days."
+        },
+        "longestStreakDays": {
+          "type": "integer",
+          "description": "Longest daily listening streak achieved."
+        },
+        "totalListeningSeconds": {
+          "type": "integer",
+          "description": "Cumulative listening time in seconds."
+        },
+        "liveSessionsCount": {
+          "type": "integer",
+          "description": "Number of radio listening sessions."
+        },
+        "eqKnobs": {
+          "type": "array",
+          "description": "Bounded list of integer equalizer knob values (max 16)."
+        },
+        "lastSyncedAt": {
+          "type": "integer",
+          "description": "Client-reported sync timestamp in epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable creation timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "tagline",
+        "avatarSeed",
+        "email",
+        "favorites",
+        "streakDays",
+        "longestStreakDays",
+        "totalListeningSeconds",
+        "liveSessionsCount",
+        "eqKnobs",
+        "lastSyncedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/CloudUserData"
+      },
+      "description": "Owner-only user profile, favorites, listening stats, and EQ preferences."
+    }
+  }
+}

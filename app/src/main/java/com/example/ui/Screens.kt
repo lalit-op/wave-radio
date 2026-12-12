@@ -72,6 +72,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.Station
+import com.example.data.StreamStatus
 import com.example.ui.theme.CyberTheme
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -566,25 +567,33 @@ fun LiveClock(accentColor: Color) {
 }
 
 val STATION_CATEGORIES_LIST = listOf(
-    "All Channels",
-    "AIR",
+    "All Stations",
+    "All India Radio",
+    "Music",
+    "FM Radio",
     "Bollywood",
-    "Hindi FM",
-    "Classics & Evergreen",
-    "Bhakti",
+    "Hindi",
     "Punjabi",
-    "Tamil",
-    "Malayalam",
-    "Telugu",
-    "Kannada",
-    "Bangla",
-    "Gujarati",
-    "Marathi",
-    "North East",
     "English",
-    "News & Talk",
-    "Artist Specials",
-    "Community"
+    "Regional Radio",
+    "Tamil",
+    "Telugu",
+    "Malayalam",
+    "Marathi",
+    "Bengali",
+    "Gujarati",
+    "Kannada",
+    "Bhojpuri",
+    "North East",
+    "Retro Music",
+    "Devotional",
+    "Classical",
+    "Artist Radio",
+    "International",
+    "News",
+    "Community Radio",
+    "Favourites",
+    "Recently Played"
 )
 
 // ============================================================
@@ -1277,7 +1286,7 @@ fun HomeScreen(
                         color = Color.White
                     )
                     Text(
-                        text = if (stationsList.isNotEmpty()) "${stationsList.size} Stations" else "991 Stations",
+                        text = "${stationsList.size} Stations",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = CyberTheme.WaveOrange
@@ -1291,7 +1300,8 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     itemsIndexed(categories) { _, cat ->
-                        val isSelected = activeCat == cat || (cat == "All Channels" && (activeCat == "All" || activeCat == "All Channels"))
+                        val isSelected = activeCat == cat ||
+                            (cat == "All Stations" && (activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
@@ -1393,6 +1403,7 @@ fun StationsScreen(
     val focusManager = LocalFocusManager.current
 
     val filteredList by viewModel.filteredStations.collectAsState(initial = emptyList())
+    val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
 
     Column(
         modifier = Modifier
@@ -1408,11 +1419,14 @@ fun StationsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 IconButton(
                     onClick = onBackToHome,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(Color(0x1AFFFFFF))
                 ) {
@@ -1423,30 +1437,57 @@ fun StationsScreen(
                     )
                 }
                 Spacer(modifier = Modifier.width(10.dp))
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(text = "All Stations", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val totalStationCount = viewModel.stations.collectAsState().value.size
+                    val isAllSelected = activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"
                     val subtitle = if (searchQuery.isNotEmpty()) {
                         "${filteredList.size} found of $totalStationCount channels"
-                    } else if (activeCat != "All" && activeCat != "All Channels") {
+                    } else if (!isAllSelected) {
                         "${filteredList.size} in $activeCat • $totalStationCount total"
                     } else {
-                        "$totalStationCount Channels Available"
+                        "$totalStationCount Channels • ${syncDiagnostics.verifiedWorkingStations} Verified"
                     }
                     Text(
                         text = subtitle,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = accentColor
+                        color = accentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            IconButton(onClick = onViewStyleToggle) {
-                Icon(
-                    imageVector = if (viewStyle == "list") Icons.Default.GridView else Icons.Default.List,
-                    contentDescription = "Toggle View mode",
-                    tint = Color.White
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = {
+                        viewModel.refreshAkashvaniNow()
+                        Toast.makeText(context, "Refreshing live Akashvani stations...", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = !syncDiagnostics.isSyncingAir,
+                    modifier = Modifier.testTag("stations_refresh_air_button")
+                ) {
+                    if (syncDiagnostics.isSyncingAir) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = accentColor
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Sync live Akashvani stations",
+                            tint = accentColor
+                        )
+                    }
+                }
+                IconButton(onClick = onViewStyleToggle) {
+                    Icon(
+                        imageVector = if (viewStyle == "list") Icons.Default.GridView else Icons.Default.List,
+                        contentDescription = "Toggle View mode",
+                        tint = Color.White
+                    )
+                }
             }
         }
 
@@ -1461,7 +1502,7 @@ fun StationsScreen(
                 .testTag("stations_search_bar"),
             placeholder = {
                 Text(
-                    text = "Search stations, genres, locations...",
+                    text = "Search name, language, category, location...",
                     color = CyberTheme.TextMuted,
                     fontSize = 14.sp
                 )
@@ -1503,7 +1544,9 @@ fun StationsScreen(
 
         // Category Tab Row
         val categories = STATION_CATEGORIES_LIST
-        val selectedCatIndex = categories.indexOfFirst { it == activeCat || (it == "All Channels" && (activeCat == "All" || activeCat == "All Channels")) }.coerceAtLeast(0)
+        val selectedCatIndex = categories.indexOfFirst {
+            it == activeCat || (it == "All Stations" && (activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"))
+        }.coerceAtLeast(0)
         ScrollableTabRow(
             selectedTabIndex = selectedCatIndex,
             edgePadding = 0.dp,
@@ -1521,7 +1564,8 @@ fun StationsScreen(
         ) {
             categories.forEach { cat ->
                 Tab(
-                    selected = (activeCat == cat) || (cat == "All Channels" && (activeCat == "All" || activeCat == "All Channels")),
+                    selected = (activeCat == cat) ||
+                        (cat == "All Stations" && (activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations")),
                     onClick = { viewModel.setActiveCategory(cat) },
                     text = { Text(text = cat, fontWeight = FontWeight.Bold) },
                     selectedContentColor = accentColor,
@@ -2649,8 +2693,22 @@ fun StationItemRow(
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                // Honest compact stream health indicator dot
+                val statusDotColor = when (station.status) {
+                    StreamStatus.VERIFIED_WORKING -> Color(0xFF00E676)
+                    StreamStatus.CONNECTING -> Color(0xFF00E5FF)
+                    StreamStatus.UNVERIFIED -> Color(0xFFFFD54F)
+                    StreamStatus.TEMPORARILY_UNAVAILABLE -> Color(0xFFFF8A65)
+                    StreamStatus.UNSUPPORTED, StreamStatus.PLAYBACK_FAILED -> Color(0xFFFF5252)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
                 Text(
                     text = station.category,
                     fontSize = 11.sp,
@@ -2658,6 +2716,21 @@ fun StationItemRow(
                     color = CyberTheme.WaveOrange.copy(alpha = 0.9f),
                     maxLines = 1
                 )
+                if (station.isDynamicAir) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF00E5FF).copy(alpha = 0.16f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "AIR",
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF00E5FF)
+                        )
+                    }
+                }
                 if (station.location.isNotBlank()) {
                     Text(
                         text = "• ${station.location}",

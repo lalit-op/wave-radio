@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         mainViewModel?.syncPlaybackState()
+        mainViewModel?.onAppForegrounded()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

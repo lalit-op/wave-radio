@@ -40,13 +40,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-fun Context.findActivity(): Activity? {
-    var cur = this
-    while (cur is ContextWrapper) {
-        if (cur is Activity) return cur
-        cur = cur.baseContext
-    }
-    return null
+tailrec fun Context?.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**
@@ -65,8 +62,6 @@ fun FirebaseAuthCard(
     val syncStatus by viewModel.firestoreSyncStatus.collectAsState()
     val favoriteStations by viewModel.favoriteStations.collectAsState(initial = emptyList())
     val streakData by viewModel.streakData.collectAsState()
-
-    var showEmailDialog by remember { mutableStateOf(false) }
 
     val accentPink = Color(0xFFFF2E93)
     val accentBlue = Color(0xFF00D2FF)
@@ -229,7 +224,7 @@ fun FirebaseAuthCard(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = if (state.isAnonymous) Icons.Default.PersonOutline else Icons.Default.Person,
+                                    imageVector = Icons.Default.Person,
                                     contentDescription = "Account",
                                     tint = accentBlue,
                                     modifier = Modifier.size(26.dp)
@@ -252,13 +247,13 @@ fun FirebaseAuthCard(
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
-                                    color = if (state.isAnonymous) Color(0x22FFFFFF) else Color(0x2200D2FF),
-                                    border = BorderStroke(0.5.dp, if (state.isAnonymous) Color(0x40FFFFFF) else accentBlue.copy(alpha = 0.6f))
+                                    color = Color(0x2200D2FF),
+                                    border = BorderStroke(0.5.dp, accentBlue.copy(alpha = 0.6f))
                                 ) {
                                     Text(
-                                        text = if (state.isAnonymous) "Guest" else "Google Auth",
+                                        text = "Google Auth",
                                         fontSize = 9.sp,
-                                        color = if (state.isAnonymous) Color.LightGray else accentBlue,
+                                        color = accentBlue,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                                     )
@@ -489,7 +484,7 @@ fun FirebaseAuthCard(
                         shadowElevation = 4.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("google_signin_button")
                     ) {
                         Row(
@@ -521,265 +516,6 @@ fun FirebaseAuthCard(
                             )
                         }
                     }
-
-                    // Secondary Buttons: "Email Sign In" and "Guest Mode"
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        // Email Sign In
-                        Surface(
-                            onClick = { showEmailDialog = true },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0x18FFFFFF),
-                            border = BorderStroke(1.dp, Color(0x28FFFFFF)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .testTag("email_signin_button")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Email,
-                                    contentDescription = "Email",
-                                    tint = accentBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Email Sign In",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
-                                )
-                            }
-                        }
-
-                        // Guest Mode (Anonymous)
-                        Surface(
-                            onClick = {
-                                viewModel.signInAnonymously()
-                                Toast.makeText(context, "Continuing as Guest with Firebase...", Toast.LENGTH_SHORT).show()
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0x18FFFFFF),
-                            border = BorderStroke(1.dp, Color(0x28FFFFFF)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .testTag("anonymous_signin_button")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PersonOutline,
-                                    contentDescription = "Guest",
-                                    tint = firebaseOrange,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Guest Mode",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Modal Dialog for Email/Password Authentication
-    if (showEmailDialog) {
-        EmailAuthDialog(
-            viewModel = viewModel,
-            onDismiss = { showEmailDialog = false }
-        )
-    }
-}
-
-/**
- * Clean modal dialog for Email / Password sign-in or account creation.
- */
-@Composable
-private fun EmailAuthDialog(
-    viewModel: MainViewModel,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    var isRegisterMode by remember { mutableStateOf(false) }
-    var emailInput by remember { mutableStateOf("") }
-    var passwordInput by remember { mutableStateOf("") }
-    var isPasswordVisible by remember { mutableStateOf(false) }
-
-    val accentPink = Color(0xFFFF2E93)
-    val accentBlue = Color(0xFF00D2FF)
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF17102C),
-            border = BorderStroke(1.dp, Brush.horizontalGradient(listOf(accentPink, accentBlue))),
-            shadowElevation = 16.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = if (isRegisterMode) "Create Firebase Account" else "Firebase Email Sign In",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = Color.White.copy(alpha = 0.7f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                // Mode Tabs
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x18FFFFFF))
-                        .padding(3.dp)
-                ) {
-                    Surface(
-                        onClick = { isRegisterMode = false },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (!isRegisterMode) Color(0x3500D2FF) else Color.Transparent,
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "Sign In",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (!isRegisterMode) Color.White else CyberTheme.TextMuted
-                            )
-                        }
-                    }
-                    Surface(
-                        onClick = { isRegisterMode = true },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isRegisterMode) Color(0x35FF2E93) else Color.Transparent,
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "Register",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isRegisterMode) Color.White else CyberTheme.TextMuted
-                            )
-                        }
-                    }
-                }
-
-                // Email Field
-                OutlinedTextField(
-                    value = emailInput,
-                    onValueChange = { emailInput = it },
-                    label = { Text("Email Address", color = CyberTheme.TextMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 13.5.sp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = accentBlue,
-                        unfocusedBorderColor = Color(0x30FFFFFF)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("email_input_field")
-                )
-
-                // Password Field
-                OutlinedTextField(
-                    value = passwordInput,
-                    onValueChange = { passwordInput = it },
-                    label = { Text("Password", color = CyberTheme.TextMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { isPasswordVisible = !isPasswordVisible }) {
-                            Icon(
-                                imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = "Toggle password visibility",
-                                tint = CyberTheme.TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    },
-                    textStyle = androidx.compose.ui.text.TextStyle(color = Color.White, fontSize = 13.5.sp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = accentBlue,
-                        unfocusedBorderColor = Color(0x30FFFFFF)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("password_input_field")
-                )
-
-                // Submit Button
-                Button(
-                    onClick = {
-                        val email = emailInput.trim()
-                        val pass = passwordInput.trim()
-                        if (email.isBlank() || pass.isBlank()) {
-                            Toast.makeText(context, "Please enter email and password", Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        if (pass.length < 6) {
-                            Toast.makeText(context, "Password must be at least 6 characters", Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        if (isRegisterMode) {
-                            viewModel.signUpWithEmail(email, pass)
-                        } else {
-                            viewModel.signInWithEmail(email, pass)
-                        }
-                        onDismiss()
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = if (isRegisterMode) accentPink else accentBlue),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .testTag("submit_auth_button")
-                ) {
-                    Text(
-                        text = if (isRegisterMode) "Create Account" else "Sign In",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
                 }
             }
         }

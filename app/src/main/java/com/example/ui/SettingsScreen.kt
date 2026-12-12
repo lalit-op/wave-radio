@@ -41,9 +41,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.OpenInBrowser
@@ -110,6 +112,8 @@ fun SettingsScreen(
     }
 
     var accountExpanded by remember { mutableStateOf(prefs.getBoolean("section_account", false)) }
+    var healthScannerExpanded by remember { mutableStateOf(prefs.getBoolean("section_health_scanner", true)) }
+    var syncHealthExpanded by remember { mutableStateOf(prefs.getBoolean("section_sync_health", true)) }
     var playbackExpanded by remember { mutableStateOf(prefs.getBoolean("section_playback", true)) }
     var appearanceExpanded by remember { mutableStateOf(prefs.getBoolean("section_appearance", true)) }
     var displayExpanded by remember { mutableStateOf(prefs.getBoolean("section_display", false)) }
@@ -124,11 +128,13 @@ fun SettingsScreen(
         prefs.edit().putBoolean(key, next).apply()
     }
 
-    val allExpanded = accountExpanded && playbackExpanded && appearanceExpanded &&
+    val allExpanded = accountExpanded && healthScannerExpanded && syncHealthExpanded && playbackExpanded && appearanceExpanded &&
             displayExpanded && websiteExpanded && shareExpanded && rateExpanded && aboutExpanded
 
     fun setAllExpanded(expand: Boolean) {
         accountExpanded = expand
+        healthScannerExpanded = expand
+        syncHealthExpanded = expand
         playbackExpanded = expand
         appearanceExpanded = expand
         displayExpanded = expand
@@ -139,6 +145,8 @@ fun SettingsScreen(
 
         prefs.edit()
             .putBoolean("section_account", expand)
+            .putBoolean("section_health_scanner", expand)
+            .putBoolean("section_sync_health", expand)
             .putBoolean("section_playback", expand)
             .putBoolean("section_appearance", expand)
             .putBoolean("section_display", expand)
@@ -163,6 +171,8 @@ fun SettingsScreen(
     val autoPlayOnLaunch by viewModel.autoPlayOnLaunch.collectAsState()
     val userName by viewModel.userName.collectAsState()
     val userAvatarSeed by viewModel.userAvatarSeed.collectAsState()
+    val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
+    val scannerState by viewModel.scannerState.collectAsState()
 
     // Dynamic accent color respecting user selection
     val accentColor = CyberTheme.getAccentColor(accentColorId)
@@ -222,6 +232,49 @@ fun SettingsScreen(
                         viewModel = viewModel,
                         userName = userName,
                         userAvatarSeed = userAvatarSeed,
+                        accentColor = accentColor
+                    )
+                }
+            }
+
+            // 3a. Section: Radio Health Scanner (Silent genuine audio verification & auto-repair)
+            item(key = "radio_health_scanner_section") {
+                val scannerSub = when {
+                    scannerState.isRunning -> "Scanning ${scannerState.overallProgressPercent}% • ${scannerState.activeScans.size} active • ${scannerState.repairedStations} repaired"
+                    scannerState.hasResumableQueue -> "Paused (${scannerState.remainingStations} remaining) • ${scannerState.workingStations} working"
+                    else -> "${scannerState.workingStations} working • ${scannerState.failedStations} failed • ${scannerState.settings.mode.label}"
+                }
+                SettingsSectionCard(
+                    sectionTitle = "Radio Health Scanner",
+                    sectionSubtitle = scannerSub,
+                    sectionIcon = Icons.Default.HealthAndSafety,
+                    accentColor = accentColor,
+                    isExpanded = healthScannerExpanded,
+                    onToggleExpand = {
+                        toggleSection("section_health_scanner", healthScannerExpanded) { healthScannerExpanded = it }
+                    }
+                ) {
+                    RadioHealthScannerSection(
+                        viewModel = viewModel,
+                        accentColor = accentColor
+                    )
+                }
+            }
+
+            // 3b. Section: Station Sync & Stream Verification Dashboard
+            item(key = "sync_health_section") {
+                SettingsSectionCard(
+                    sectionTitle = "Station Sync & Health",
+                    sectionSubtitle = "${syncDiagnostics.totalUniqueStations} unique • ${syncDiagnostics.verifiedWorkingStations} verified • Live AIR",
+                    sectionIcon = Icons.Default.CloudSync,
+                    accentColor = accentColor,
+                    isExpanded = syncHealthExpanded,
+                    onToggleExpand = {
+                        toggleSection("section_sync_health", syncHealthExpanded) { syncHealthExpanded = it }
+                    }
+                ) {
+                    StationSyncDashboardCard(
+                        viewModel = viewModel,
                         accentColor = accentColor
                     )
                 }
@@ -327,7 +380,7 @@ fun SettingsScreen(
             item(key = "share_section") {
                 SettingsSectionCard(
                     sectionTitle = "Share Wave Radio",
-                    sectionSubtitle = "Invite friends to 990+ global live frequencies",
+                    sectionSubtitle = "Invite friends to ${syncDiagnostics.totalUniqueStations} live radio stations",
                     sectionIcon = Icons.Default.Share,
                     accentColor = accentColor,
                     isExpanded = shareExpanded,
@@ -374,6 +427,7 @@ fun SettingsScreen(
                     }
                 ) {
                     AboutSettingsGroup(
+                        totalStationsCount = syncDiagnostics.totalUniqueStations,
                         onOpenPrivacyPolicy = { showPrivacyDialog = true },
                         onOpenTerms = { showTermsDialog = true },
                         onResetSettings = { showResetDialog = true },
@@ -1356,7 +1410,7 @@ private fun WebPortalSettingsGroup(
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(
-            text = "Browse all 990+ global frequencies, view live track metadata, and discover exclusive channels directly from the Wave Radio web portal.",
+            text = "Browse live radio frequencies, view live track metadata, and discover exclusive channels directly from the Wave Radio web portal.",
             fontSize = 12.sp,
             color = Color(0xFFB0B0C4),
             lineHeight = 17.sp
@@ -1795,6 +1849,7 @@ private fun RateSettingsGroup(
  */
 @Composable
 private fun AboutSettingsGroup(
+    totalStationsCount: Int,
     onOpenPrivacyPolicy: () -> Unit,
     onOpenTerms: () -> Unit,
     onResetSettings: () -> Unit,
@@ -1839,8 +1894,8 @@ private fun AboutSettingsGroup(
         HorizontalDivider(color = Color(0x12FFFFFF))
 
         // Info rows
-        AboutRowItem(label = "Playback Engine", value = "CyberStream Low-Latency Core")
-        AboutRowItem(label = "Curated Broadcasters", value = "990+ Live Frequencies")
+        AboutRowItem(label = "Playback Engine", value = "Media3 ExoPlayer Adaptive Core")
+        AboutRowItem(label = "Curated Broadcasters", value = "$totalStationsCount Unique Live Stations")
         AboutRowItem(label = "Developer & Curator", value = "Wave Radio Team • Lalit OP")
         AboutRowItem(label = "Official Web Hub", value = "https://lalit-op.github.io/harshu/radio/")
 

@@ -136,10 +136,16 @@ class PlaybackService : MediaSessionService() {
 
     private fun initializePlayer() {
         val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) WaveRadio/2.0 Chrome/124.0.0.0 Mobile Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
+            .setConnectTimeoutMs(12000)
             .setReadTimeoutMs(15000)
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Icy-MetaData" to "1",
+                    "Accept" to "*/*"
+                )
+            )
 
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(this)
             .setDataSourceFactory(httpDataSourceFactory)
@@ -375,7 +381,10 @@ class PlaybackService : MediaSessionService() {
         ): IntArray {
             builder.setChannelId(CHANNEL_ID)
             builder.setSmallIcon(R.drawable.ic_notification_app_logo)
-            builder.setSubText("🔴 LIVE • All India Radio (AIR)")
+            val genre = session.player.mediaMetadata.genre?.toString()?.takeIf { it.isNotBlank() }
+                ?: session.player.mediaMetadata.subtitle?.toString()?.takeIf { it.isNotBlank() }
+                ?: "Wave Radio"
+            builder.setSubText("LIVE • $genre")
             builder.color = 0xFFFF7A00.toInt()
             builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
@@ -503,10 +512,10 @@ class PlaybackService : MediaSessionService() {
             val currentItemMeta = wrappedPlayer.currentMediaItem?.mediaMetadata
 
             val title = if (!currentItemMeta?.title.isNullOrBlank()) currentItemMeta?.title else if (!base.title.isNullOrBlank()) base.title else "Wave Radio"
-            val artist = if (!currentItemMeta?.artist.isNullOrBlank()) currentItemMeta?.artist else if (!base.artist.isNullOrBlank()) base.artist else "All India Radio (AIR)"
+            val artist = if (!currentItemMeta?.artist.isNullOrBlank()) currentItemMeta?.artist else if (!base.artist.isNullOrBlank()) base.artist else "Wave Radio Live"
             val subtitle = if (!currentItemMeta?.subtitle.isNullOrBlank()) currentItemMeta?.subtitle else if (!base.subtitle.isNullOrBlank()) base.subtitle else "Live Radio"
             val albumTitle = if (!currentItemMeta?.albumTitle.isNullOrBlank()) currentItemMeta?.albumTitle else if (!base.albumTitle.isNullOrBlank()) base.albumTitle else "Wave Radio Live"
-            val genre = if (!currentItemMeta?.genre.isNullOrBlank()) currentItemMeta?.genre else if (!base.genre.isNullOrBlank()) base.genre else "AIR"
+            val genre = if (!currentItemMeta?.genre.isNullOrBlank()) currentItemMeta?.genre else if (!base.genre.isNullOrBlank()) base.genre else "Radio"
 
             val channelArtworkUri = currentItemMeta?.artworkUri ?: base.artworkUri ?: fallbackAppLogoUri
 

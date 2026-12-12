@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable security primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Schema validation blueprint for CloudUserData
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.uid == request.auth.uid &&
+             data.displayName is string && data.displayName.size() <= 100 &&
+             data.tagline is string && data.tagline.size() <= 120 &&
+             data.avatarSeed is string && data.avatarSeed.size() <= 120 &&
+             data.email is string && data.email.size() <= 254 &&
+             data.favorites is list && data.favorites.size() <= 500 &&
+             (data.favorites.size() == 0 || data.favorites[0] is int) &&
+             data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 100000 &&
+             data.longestStreakDays is int && data.longestStreakDays >= 0 && data.longestStreakDays <= 100000 &&
+             data.totalListeningSeconds is int && data.totalListeningSeconds >= 0 &&
+             data.liveSessionsCount is int && data.liveSessionsCount >= 0 &&
+             data.eqKnobs is list && data.eqKnobs.size() <= 16 &&
+             (data.eqKnobs.size() == 0 || data.eqKnobs[0] is int) &&
+             data.lastSyncedAt is int && data.lastSyncedAt >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // Per-user profile, favorites, streak stats, and EQ preferences (PII-isolated: owner-only)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll([
+                         'uid', 'displayName', 'tagline', 'avatarSeed', 'email',
+                         'favorites', 'streakDays', 'longestStreakDays',
+                         'totalListeningSeconds', 'liveSessionsCount',
+                         'eqKnobs', 'lastSyncedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'uid', 'displayName', 'tagline', 'avatarSeed', 'email',
+                         'favorites', 'streakDays', 'longestStreakDays',
+                         'totalListeningSeconds', 'liveSessionsCount',
+                         'eqKnobs', 'lastSyncedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       isOwner(userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'tagline', 'avatarSeed', 'email',
+                         'favorites', 'streakDays', 'longestStreakDays',
+                         'totalListeningSeconds', 'liveSessionsCount',
+                         'eqKnobs', 'lastSyncedAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+  }
+}

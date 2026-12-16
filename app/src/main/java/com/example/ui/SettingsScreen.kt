@@ -1239,11 +1239,13 @@ private fun AccountSettingsGroup(
             thickness = 1.dp
         )
 
-        // Firebase Cloud Auth & Firestore Database Sync
-        FirebaseAuthCard(
-            viewModel = viewModel,
-            modifier = Modifier.fillMaxWidth()
-        )
+        // Firebase Cloud Auth & Firestore Database Sync (only when configured)
+        if (viewModel.isFirebaseConfigured) {
+            FirebaseAuthCard(
+                viewModel = viewModel,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 

@@ -57,7 +57,7 @@ It combines live radio streaming with station discovery, search, favorites, back
 
 <p align="center">
 
-<a href="https://www.mediafire.com/file/scjkjh7pp390k0v/Wave_Radio.apk/file">
+<a href="https://github.com/lalit-op/wave-radio/releases/latest/download/Wave_Radio.apk">
 
 <img src="https://img.shields.io/badge/⬇️%20DOWNLOAD%20LATEST%20APK-ff2b9a?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest Wave Radio APK">
 
@@ -90,7 +90,7 @@ The previous Wave Radio APK is available for testing and comparison.
 
 <p align="center">
 
-<a href="https://www.mediafire.com/file/3hwse07ued9a7nv/Wave_Radio.apk/file">
+<a href="https://github.com/lalit-op/wave-radio/releases">
 
 <img src="https://img.shields.io/badge/⬇️%20DOWNLOAD%20PREVIOUS%20APK-6c63ff?style=for-the-badge&logo=android&logoColor=white" alt="Download Previous Wave Radio APK">
 

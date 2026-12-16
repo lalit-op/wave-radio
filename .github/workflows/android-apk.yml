@@ -31,8 +31,7 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" \
-            "platforms;android-36" \
-            "platforms;android-36-ext1"
+            "platforms;android-36"
 
       - name: Create temporary debug signing key
         run: |

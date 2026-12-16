@@ -478,15 +478,17 @@ fun ProfileScreen(
             // ============================================================
             // 3.5. FIREBASE AUTH & FIRESTORE CLOUD DATABASE
             // ============================================================
-            item {
-                FirebaseAuthCard(
-                    viewModel = viewModel,
-                    modifier = Modifier.graphicsLayer {
-                        alpha = cardAlpha
-                        translationY = cardOffset
-                    },
-                    onNavigateToSettings = onNavigateToSettings
-                )
+            if (viewModel.isFirebaseConfigured) {
+                item {
+                    FirebaseAuthCard(
+                        viewModel = viewModel,
+                        modifier = Modifier.graphicsLayer {
+                            alpha = cardAlpha
+                            translationY = cardOffset
+                        },
+                        onNavigateToSettings = onNavigateToSettings
+                    )
+                }
             }
 
             // ============================================================

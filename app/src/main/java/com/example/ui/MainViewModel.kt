@@ -414,14 +414,22 @@ class MainViewModel(
     private var audioFxSupported: Boolean = true
 
     // Firebase Auth & Cloud Firestore Services
-    val authService = FirebaseAuthService(context, viewModelScope)
-    val firestoreService = FirestoreSyncService(context, viewModelScope)
+    // Firebase is optional. Core radio features run locally when no Firebase project is configured.
+    private val firebaseEnabled = FirebaseManager.isConfigured()
+    private val authService: FirebaseAuthService? = if (firebaseEnabled) {
+        runCatching { FirebaseAuthService(context, viewModelScope) }.getOrNull()
+    } else null
+    private val firestoreService: FirestoreSyncService? = if (firebaseEnabled) {
+        runCatching { FirestoreSyncService(context, viewModelScope) }.getOrNull()
+    } else null
 
-    val userAuthState: StateFlow<UserAuthState> = authService.authState
-    val firestoreSyncStatus: StateFlow<SyncStatus> = firestoreService.syncStatus
+    val userAuthState: StateFlow<UserAuthState> =
+        authService?.authState ?: MutableStateFlow(UserAuthState.SignedOut)
+    val firestoreSyncStatus: StateFlow<SyncStatus> =
+        firestoreService?.syncStatus ?: MutableStateFlow(SyncStatus.Idle)
 
     val isFirebaseConfigured: Boolean
-        get() = FirebaseManager.isConfigured()
+        get() = firebaseEnabled && authService != null && firestoreService != null
 
     fun getWebClientId(): String? = FirebaseManager.getWebClientId(context)
 
@@ -571,8 +579,10 @@ class MainViewModel(
     }
 
     private fun initFirebaseAuthSync() {
+        val auth = authService ?: return
+        val firestore = firestoreService ?: return
         viewModelScope.launch {
-            authService.authState.collect { state ->
+            auth.authState.collect { state ->
                 when (state) {
                     is UserAuthState.SignedIn -> {
                         if (state.displayName.isNotBlank() && (_userName.value == "User" || _userName.value.isBlank())) {
@@ -582,7 +592,7 @@ class MainViewModel(
                         syncWithFirestore(state.uid)
                     }
                     is UserAuthState.SignedOut -> {
-                        firestoreService.stopListening()
+                        firestore.stopListening()
                     }
                     else -> Unit
                 }
@@ -591,7 +601,7 @@ class MainViewModel(
     }
 
     fun triggerCloudSync() {
-        val authState = authService.authState.value
+        val authState = authService?.authState?.value ?: return
         if (authState is UserAuthState.SignedIn) {
             syncWithFirestore(authState.uid, forceUpload = true)
         }
@@ -599,7 +609,8 @@ class MainViewModel(
 
     private fun syncWithFirestore(uid: String, forceUpload: Boolean = false) {
         viewModelScope.launch {
-            val result = firestoreService.fetchUserData(uid)
+            val firestore = firestoreService ?: return@launch
+            val result = firestore.fetchUserData(uid)
             val cloudData = result.getOrNull()
 
             if (cloudData != null && !forceUpload) {
@@ -633,7 +644,7 @@ class MainViewModel(
             }
 
             // Real-time snapshot sync from Firestore
-            firestoreService.startListeningToUserData(uid) { updatedCloudData ->
+            firestore.startListeningToUserData(uid) { updatedCloudData ->
                 if (updatedCloudData.displayName.isNotBlank() && updatedCloudData.displayName != _userName.value) {
                     _userName.value = updatedCloudData.displayName
                 }
@@ -648,7 +659,9 @@ class MainViewModel(
     }
 
     fun uploadLocalDataToCloud(uid: String? = null) {
-        val targetUid = uid ?: (authService.authState.value as? UserAuthState.SignedIn)?.uid ?: return
+        val firestore = firestoreService ?: return
+        val auth = authService ?: return
+        val targetUid = uid ?: (auth.authState.value as? UserAuthState.SignedIn)?.uid ?: return
         viewModelScope.launch {
             val favs = repository.favoriteStations.first()
             val favIds = favs.map { it.id }
@@ -658,7 +671,7 @@ class MainViewModel(
                 displayName = _userName.value,
                 tagline = _userTagline.value,
                 avatarSeed = _userAvatarSeed.value,
-                email = (authService.authState.value as? UserAuthState.SignedIn)?.email ?: "",
+                email = (auth.authState.value as? UserAuthState.SignedIn)?.email ?: "",
                 favorites = favIds,
                 streakDays = streak.currentStreak,
                 longestStreakDays = streak.longestStreak,
@@ -667,28 +680,29 @@ class MainViewModel(
                 eqKnobs = _eqKnobs.value,
                 lastSyncedAt = System.currentTimeMillis()
             )
-            firestoreService.saveUserData(cloudData)
+            firestore.saveUserData(cloudData)
         }
     }
 
     fun signInWithGoogle(activity: Activity) {
         viewModelScope.launch {
-            authService.signInWithGoogle(activity)
+            authService?.signInWithGoogle(activity)
         }
     }
 
     fun attemptAutoSignIn(activity: Activity) {
-        authService.attemptAutoSignIn(activity)
+        authService?.attemptAutoSignIn(activity)
     }
 
     fun signOut() {
-        authService.signOut(beforeSignOut = {
-            firestoreService.stopListening()
+        val auth = authService ?: return
+        auth.signOut(beforeSignOut = {
+            firestoreService?.stopListening()
         })
     }
 
     fun clearAuthError() {
-        authService.clearError()
+        authService?.clearError()
     }
 
     private fun initWebPlayback() {
@@ -1403,8 +1417,8 @@ class MainViewModel(
                 cm?.unregisterNetworkCallback(cb)
             }
             networkCallback = null
-            firestoreService.stopListening()
-            authService.cleanup()
+            firestoreService?.stopListening()
+            authService?.cleanup()
             physicalEq?.release()
             physicalBassBoost?.release()
         } catch (_: Exception) {}

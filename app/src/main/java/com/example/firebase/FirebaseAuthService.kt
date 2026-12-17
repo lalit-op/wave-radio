@@ -41,7 +41,10 @@ class FirebaseAuthService(
 ) {
     private val appContext = context.applicationContext
     private val auth: FirebaseAuth = Firebase.auth
-    private val credentialManager: CredentialManager = CredentialManager.create(appContext)
+    private val credentialManager: CredentialManager by lazy { CredentialManager.create(appContext) }
+
+    @Volatile
+    private var lastProfileRefreshAtMs: Long = 0L
 
     private val _authState = MutableStateFlow<UserAuthState>(
         auth.currentUser?.toSignedInState() ?: UserAuthState.SignedOut
@@ -54,15 +57,58 @@ class FirebaseAuthService(
     }
 
     init {
+        // Read cached Firebase Auth user immediately (zero network); defer network reload until Home is interactive
         auth.addAuthStateListener(authStateListener)
     }
 
+    /**
+     * Refreshes the currently authenticated Firebase profile (displayName, email, photoUrl, providerId)
+     * in the background without requesting any additional permissions.
+     * Throttled by default so repeated foreground resumes do not spam network requests.
+     * Gracefully signs out if the authentication session has expired or been revoked.
+     */
+    fun refreshCurrentUserProfile(force: Boolean = false) {
+        val user = auth.currentUser ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastProfileRefreshAtMs < PROFILE_REFRESH_COOLDOWN_MS) return
+        lastProfileRefreshAtMs = now
+        scope.launch {
+            try {
+                user.reload().await()
+                auth.currentUser?.let { refreshed ->
+                    _authState.value = refreshed.toSignedInState()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: com.google.firebase.auth.FirebaseAuthInvalidUserException) {
+                Log.w(TAG, "Expired or revoked Firebase session detected; signing out cleanly", e)
+                auth.signOut()
+                _authState.value = UserAuthState.SignedOut
+            } catch (e: Exception) {
+                Log.d(TAG, "Profile refresh skipped: ${e.message}")
+            }
+        }
+    }
+
     private fun FirebaseUser.toSignedInState(): UserAuthState.SignedIn {
+        val primaryProvider = providerData.firstOrNull {
+            it.providerId.isNotBlank() && it.providerId != "firebase"
+        }
+        val resolvedProviderId = primaryProvider?.providerId ?: providerId.ifBlank { "google.com" }
+        val resolvedPhotoUrl = (photoUrl ?: primaryProvider?.photoUrl)?.toString()
+            ?.takeIf { it.isNotBlank() }
+        val resolvedEmail = (email?.takeIf { it.isNotBlank() } ?: primaryProvider?.email).orEmpty()
+        val resolvedDisplayName = displayName?.takeIf { it.isNotBlank() }
+            ?: primaryProvider?.displayName?.takeIf { it.isNotBlank() }
+            ?: resolvedEmail.substringBefore("@").takeIf { it.isNotBlank() }
+            ?: "Wave Listener"
+
         return UserAuthState.SignedIn(
             uid = uid,
-            displayName = displayName?.takeIf { it.isNotBlank() } ?: email?.substringBefore("@") ?: "Wave Listener",
-            email = email ?: "",
-            photoUrl = photoUrl?.toString()
+            displayName = resolvedDisplayName,
+            email = resolvedEmail,
+            photoUrl = resolvedPhotoUrl,
+            providerId = resolvedProviderId
         )
     }
 
@@ -176,5 +222,6 @@ class FirebaseAuthService(
 
     private companion object {
         const val TAG = "Auth"
+        const val PROFILE_REFRESH_COOLDOWN_MS = 5 * 60 * 1000L
     }
 }

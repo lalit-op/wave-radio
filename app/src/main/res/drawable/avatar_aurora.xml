@@ -1,0 +1,98 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="128dp"
+    android:height="128dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+
+    <!-- Deep Purple & Azure Aurora Backdrop -->
+    <path android:pathData="M64,0 A64,64 0 1,1 63.99,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="16"
+                android:startY="8"
+                android:endX="114"
+                android:endY="120"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF4F46E5" />
+                <item android:offset="0.48" android:color="#FF7C3AED" />
+                <item android:offset="1.0" android:color="#FF1E1B4B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft Atmospheric Aurora Glow Arc -->
+    <path android:pathData="M0,48 C28,22 72,18 128,42 L128,0 L0,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="20"
+                android:startY="6"
+                android:endX="106"
+                android:endY="48"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#5538BDF8" />
+                <item android:offset="0.55" android:color="#44C084FC" />
+                <item android:offset="1.0" android:color="#004F46E5" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Secondary Atmospheric Radial Rim Light -->
+    <path android:pathData="M64,12 A52,52 0 1,1 63.99,12 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="64"
+                android:centerY="42"
+                android:gradientRadius="56"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#48A5F3FC" />
+                <item android:offset="0.55" android:color="#22A855F7" />
+                <item android:offset="1.0" android:color="#001E1B4B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Ambient Horizon Band -->
+    <path
+        android:pathData="M8,66 Q44,50 82,60 T126,52"
+        android:strokeWidth="2.4"
+        android:strokeColor="#38E0E7FF"
+        android:strokeLineCap="round" />
+
+    <!-- Minimalist Human Silhouette — Head -->
+    <path android:pathData="M64,34 A16.5,16.5 0 1,1 63.99,34 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="52"
+                android:startY="34"
+                android:endX="76"
+                android:endY="68"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFF5F3FF" />
+                <item android:offset="1.0" android:color="#FFC4B5FD" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Minimalist Human Silhouette — Shoulders -->
+    <path android:pathData="M24,116 C28,89 44,77 64,77 C84,77 100,89 104,116 C92,124 78,128 64,128 C50,128 36,124 24,116 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="64"
+                android:startY="77"
+                android:endX="64"
+                android:endY="128"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFEDE9FE" />
+                <item android:offset="0.6" android:color="#FFA78BFA" />
+                <item android:offset="1.0" android:color="#FF6D28D9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Delicate Inner Border Rim -->
+    <path
+        android:pathData="M64,2 A62,62 0 1,1 63.99,2 Z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#33FFFFFF" />
+</vector>

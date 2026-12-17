@@ -125,7 +125,6 @@ class WebPlaybackService : Service() {
         return try {
             val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
             BitmapFactory.decodeResource(resources, R.drawable.ic_notification_app_logo, opts)
-                ?: BitmapFactory.decodeResource(resources, R.drawable.wave_radio_logo, opts)
                 ?: BitmapFactory.decodeResource(resources, R.drawable.ic_wave_app_logo, opts)
         } catch (_: Throwable) {
             null
@@ -134,7 +133,7 @@ class WebPlaybackService : Service() {
 
     private suspend fun loadArtworkBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
         try {
-            val loader = ImageLoader(this@WebPlaybackService)
+            val loader = coil.Coil.imageLoader(this@WebPlaybackService)
             val req = ImageRequest.Builder(this@WebPlaybackService)
                 .data(url)
                 .allowHardware(false)

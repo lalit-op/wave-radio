@@ -10,6 +10,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.PersistentCacheSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -22,22 +24,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
 class FirestoreSyncService(
-    private val db: FirebaseFirestore,
+    dbProvider: () -> FirebaseFirestore,
     private val scope: CoroutineScope,
-    private val auth: FirebaseAuth = Firebase.auth
+    authProvider: () -> FirebaseAuth = { Firebase.auth }
 ) {
+    constructor(
+        db: FirebaseFirestore,
+        scope: CoroutineScope,
+        auth: FirebaseAuth = Firebase.auth
+    ) : this(
+        dbProvider = { db },
+        scope = scope,
+        authProvider = { auth }
+    )
+
     constructor(context: Context, scope: CoroutineScope) : this(
-        db = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        ),
+        dbProvider = { buildAndroidFirestore(context.applicationContext) },
         scope = scope
     )
+
+    private val db: FirebaseFirestore by lazy(dbProvider)
+    private val auth: FirebaseAuth by lazy(authProvider)
 
     private val _syncStatus = MutableStateFlow<SyncStatus>(SyncStatus.Idle)
     val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
 
     private var listenerJob: Job? = null
     private var activeUserId: String? = null
+
+    @Volatile
+    private var lastSyncedProfileSignature: String? = null
 
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
@@ -80,11 +96,37 @@ class FirestoreSyncService(
             val sanitizedTagline = data.tagline.take(120)
             val sanitizedAvatarSeed = data.avatarSeed.take(120)
             val sanitizedEmail = data.email.take(254)
+            val sanitizedPhotoUrl = sanitizeHttpPhotoUrl(data.photoURL)
+            val sanitizedAvatarType = AvatarType.fromId(data.avatarType).id
+            val sanitizedSelectedAvatarId = PredefinedAvatar.fromId(data.selectedAvatarId)?.id ?: ""
+            val sanitizedStartupAnimation = sanitizeStartupAnimationId(data.startupAnimation)
             val sanitizedStreak = data.streakDays.coerceIn(0, 100000)
             val sanitizedLongestStreak = data.longestStreakDays.coerceIn(0, 100000)
             val sanitizedTotalSec = data.totalListeningSeconds.coerceAtLeast(0L)
             val sanitizedSessions = data.liveSessionsCount.coerceAtLeast(0)
             val sanitizedLastSynced = data.lastSyncedAt.coerceAtLeast(0L)
+
+            val payloadSignature = buildProfileSignature(
+                uid = currentUid,
+                displayName = sanitizedDisplayName,
+                tagline = sanitizedTagline,
+                avatarSeed = sanitizedAvatarSeed,
+                email = sanitizedEmail,
+                photoUrl = sanitizedPhotoUrl,
+                avatarType = sanitizedAvatarType,
+                selectedAvatarId = sanitizedSelectedAvatarId,
+                startupAnimation = sanitizedStartupAnimation,
+                favorites = sanitizedFavorites,
+                streakDays = sanitizedStreak,
+                longestStreakDays = sanitizedLongestStreak,
+                totalSec = sanitizedTotalSec,
+                sessions = sanitizedSessions,
+                eqKnobs = sanitizedEqKnobs
+            )
+            if (payloadSignature == lastSyncedProfileSignature) {
+                _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
+                return Result.success(Unit)
+            }
 
             val docRef = db.collection("users").document(currentUid)
             val exists = docRef.get().await().exists()
@@ -96,6 +138,10 @@ class FirestoreSyncService(
                     "tagline" to sanitizedTagline,
                     "avatarSeed" to sanitizedAvatarSeed,
                     "email" to sanitizedEmail,
+                    "photoURL" to sanitizedPhotoUrl,
+                    "avatarType" to sanitizedAvatarType,
+                    "selectedAvatarId" to sanitizedSelectedAvatarId,
+                    "startupAnimation" to sanitizedStartupAnimation,
                     "favorites" to sanitizedFavorites,
                     "streakDays" to sanitizedStreak,
                     "longestStreakDays" to sanitizedLongestStreak,
@@ -114,6 +160,10 @@ class FirestoreSyncService(
                     "tagline" to sanitizedTagline,
                     "avatarSeed" to sanitizedAvatarSeed,
                     "email" to sanitizedEmail,
+                    "photoURL" to sanitizedPhotoUrl,
+                    "avatarType" to sanitizedAvatarType,
+                    "selectedAvatarId" to sanitizedSelectedAvatarId,
+                    "startupAnimation" to sanitizedStartupAnimation,
                     "favorites" to sanitizedFavorites,
                     "streakDays" to sanitizedStreak,
                     "longestStreakDays" to sanitizedLongestStreak,
@@ -127,14 +177,153 @@ class FirestoreSyncService(
                 docRef.set(createPayload).await()
             }
 
+            lastSyncedProfileSignature = payloadSignature
             _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            lastSyncedProfileSignature = null
             handleFirestoreError(e, operation, docPath)
             _syncStatus.value = SyncStatus.Error(e.localizedMessage ?: "Failed to sync profile")
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Targeted partial update for user avatar preference so changing avatars
+     * avoids rewriting favorites, listening streaks, or equalizer settings.
+     * Falls back to saveUserData if the user profile document does not exist yet.
+     */
+    suspend fun updateAvatarPreference(
+        uid: String,
+        photoURL: String,
+        avatarType: AvatarType,
+        selectedAvatarId: String,
+        fallbackProfile: CloudUserData
+    ): Result<Unit> {
+        val docPath = "users/$uid"
+        return try {
+            val currentUid = requireUserId()
+            check(currentUid == uid) { "Signed-in user changed; refusing cross-user avatar write." }
+            _syncStatus.value = SyncStatus.Syncing
+
+            val sanitizedPhotoUrl = sanitizeHttpPhotoUrl(photoURL)
+            val sanitizedAvatarId = PredefinedAvatar.fromId(selectedAvatarId)?.id ?: ""
+            val docRef = db.collection("users").document(currentUid)
+            val existingSnapshot = docRef.get().await()
+
+            if (existingSnapshot.exists()) {
+                val existingPhoto = existingSnapshot.getString("photoURL").orEmpty()
+                val existingType = existingSnapshot.getString("avatarType").orEmpty()
+                val existingAvatarId = existingSnapshot.getString("selectedAvatarId").orEmpty()
+                // Skip redundant Firestore write if values are already identical
+                if (existingPhoto == sanitizedPhotoUrl &&
+                    existingType == avatarType.id &&
+                    existingAvatarId == sanitizedAvatarId
+                ) {
+                    _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
+                    return Result.success(Unit)
+                }
+
+                docRef.update(
+                    mapOf(
+                        "photoURL" to sanitizedPhotoUrl,
+                        "avatarType" to avatarType.id,
+                        "selectedAvatarId" to sanitizedAvatarId,
+                        "lastSyncedAt" to System.currentTimeMillis(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
+                Result.success(Unit)
+            } else {
+                saveUserData(
+                    fallbackProfile.copy(
+                        uid = currentUid,
+                        photoURL = sanitizedPhotoUrl,
+                        avatarType = avatarType.id,
+                        selectedAvatarId = sanitizedAvatarId,
+                        lastSyncedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            _syncStatus.value = SyncStatus.Error(e.localizedMessage ?: "Failed to update avatar")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Targeted partial update for startup animation preference to avoid rewriting
+     * favorites, streaks, or equalizer settings, skipping redundant writes when unchanged.
+     */
+    suspend fun updateStartupAnimationPreference(
+        uid: String,
+        startupAnimation: String,
+        fallbackProfile: CloudUserData
+    ): Result<Unit> {
+        val docPath = "users/$uid"
+        return try {
+            val currentUid = requireUserId()
+            check(currentUid == uid) { "Signed-in user changed; refusing cross-user startup preference write." }
+            val sanitized = sanitizeStartupAnimationId(startupAnimation)
+            if (sanitized.isBlank()) return Result.success(Unit)
+            _syncStatus.value = SyncStatus.Syncing
+
+            val docRef = db.collection("users").document(currentUid)
+            val existingSnapshot = docRef.get().await()
+            if (existingSnapshot.exists()) {
+                val existingValue = existingSnapshot.getString("startupAnimation").orEmpty()
+                if (existingValue == sanitized) {
+                    _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
+                    return Result.success(Unit)
+                }
+                docRef.update(
+                    mapOf(
+                        "startupAnimation" to sanitized,
+                        "lastSyncedAt" to System.currentTimeMillis(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                _syncStatus.value = SyncStatus.Synced(System.currentTimeMillis())
+                Result.success(Unit)
+            } else {
+                saveUserData(
+                    fallbackProfile.copy(
+                        uid = currentUid,
+                        startupAnimation = sanitized,
+                        lastSyncedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            _syncStatus.value = SyncStatus.Error(e.localizedMessage ?: "Failed to update startup animation")
+            Result.failure(e)
+        }
+    }
+
+    private fun sanitizeStartupAnimationId(raw: String): String {
+        return when (raw.trim().lowercase()) {
+            "classic", "wave_motion", "none" -> raw.trim().lowercase()
+            else -> ""
+        }
+    }
+
+    private fun sanitizeHttpPhotoUrl(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true)
+        ) {
+            trimmed.take(1024)
+        } else {
+            ""
         }
     }
 
@@ -175,6 +364,7 @@ class FirestoreSyncService(
         listenerJob?.cancel()
         listenerJob = null
         activeUserId = null
+        lastSyncedProfileSignature = null
         _syncStatus.value = SyncStatus.Idle
     }
 
@@ -192,6 +382,10 @@ class FirestoreSyncService(
             tagline = raw["tagline"] as? String ?: "",
             avatarSeed = raw["avatarSeed"] as? String ?: "",
             email = raw["email"] as? String ?: "",
+            photoURL = raw["photoURL"] as? String ?: "",
+            avatarType = raw["avatarType"] as? String ?: AvatarType.GOOGLE.id,
+            selectedAvatarId = raw["selectedAvatarId"] as? String ?: PredefinedAvatar.DEFAULT.id,
+            startupAnimation = raw["startupAnimation"] as? String ?: "",
             favorites = favoritesList,
             streakDays = (raw["streakDays"] as? Number)?.toInt() ?: 0,
             longestStreakDays = (raw["longestStreakDays"] as? Number)?.toInt() ?: 0,
@@ -204,7 +398,42 @@ class FirestoreSyncService(
         )
     }
 
+    private fun buildProfileSignature(
+        uid: String,
+        displayName: String,
+        tagline: String,
+        avatarSeed: String,
+        email: String,
+        photoUrl: String,
+        avatarType: String,
+        selectedAvatarId: String,
+        startupAnimation: String,
+        favorites: List<Int>,
+        streakDays: Int,
+        longestStreakDays: Int,
+        totalSec: Long,
+        sessions: Int,
+        eqKnobs: List<Int>
+    ): String {
+        return "$uid|$displayName|$tagline|$avatarSeed|$email|$photoUrl|$avatarType|$selectedAvatarId|$startupAnimation|${favorites.joinToString(",")}|$streakDays|$longestStreakDays|$totalSec|$sessions|${eqKnobs.joinToString(",")}"
+    }
+
     private companion object {
         const val TAG = "FirestoreSyncService"
     }
+}
+
+private fun buildAndroidFirestore(appContext: Context): FirebaseFirestore {
+    val instance = FirebaseFirestore.getInstance(
+        appContext.getString(R.string.firestore_database_id)
+    )
+    runCatching {
+        val cacheSettings = PersistentCacheSettings.newBuilder()
+            .setSizeBytes(10L * 1024L * 1024L)
+            .build()
+        instance.firestoreSettings = FirebaseFirestoreSettings.Builder()
+            .setLocalCacheSettings(cacheSettings)
+            .build()
+    }
+    return instance
 }

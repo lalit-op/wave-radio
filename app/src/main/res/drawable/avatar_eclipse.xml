@@ -1,0 +1,89 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="128dp"
+    android:height="128dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+
+    <!-- Dark Charcoal & Obsidian Backdrop -->
+    <path android:pathData="M64,0 A64,64 0 1,1 63.99,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="16"
+                android:startY="12"
+                android:endX="112"
+                android:endY="118"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF334155" />
+                <item android:offset="0.48" android:color="#FF1E293B" />
+                <item android:offset="1.0" android:color="#FF090D16" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Silver Corona Glow -->
+    <path android:pathData="M64,16 A48,48 0 1,1 63.99,16 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="76"
+                android:centerY="54"
+                android:gradientRadius="46"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#52E2E8F0" />
+                <item android:offset="0.55" android:color="#1F94A3B8" />
+                <item android:offset="1.0" android:color="#00090D16" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Outer Minimalist Geometric Ring -->
+    <path
+        android:pathData="M64,20 A44,44 0 1,1 63.99,20 Z"
+        android:strokeWidth="1.4"
+        android:strokeColor="#38CBD5E1" />
+
+    <!-- Luminous Silver Eclipse Disc -->
+    <path android:pathData="M64,31 A33,33 0 1,1 63.99,31 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="94"
+                android:startY="32"
+                android:endX="36"
+                android:endY="94"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFF8FAFC" />
+                <item android:offset="0.5" android:color="#FFCBD5E1" />
+                <item android:offset="1.0" android:color="#FF64748B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Offset Charcoal Umbra Creating Sophisticated Crescent Eclipse -->
+    <path android:pathData="M55,35 A29,29 0 1,1 54.99,35 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="30"
+                android:startY="34"
+                android:endX="82"
+                android:endY="90"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF1E293B" />
+                <item android:offset="1.0" android:color="#FF0B1120" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Precision Geometric Accent Diamond & Orbital Point -->
+    <path
+        android:pathData="M95,35 L98,38 L95,41 L92,38 Z"
+        android:fillColor="#E2E8F0" />
+    <path
+        android:pathData="M34,88 A2.2,2.2 0 1,1 33.99,88 Z"
+        android:fillColor="#94A3B8" />
+
+    <!-- Delicate Inner Border Rim -->
+    <path
+        android:pathData="M64,2 A62,62 0 1,1 63.99,2 Z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#33E2E8F0" />
+</vector>

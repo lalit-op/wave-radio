@@ -176,12 +176,12 @@ class RadioUpgradeTest {
         assertEquals("https://mirchi.example.com/stream.mp3", mirchi.url)
         assertEquals(StreamStatus.VERIFIED_WORKING, mirchi.status)
 
-        // Case B / Dynamic AIR: ID, logo, favorite preserved; URL updated; old URL retained as fallback
+        // Case B / Dynamic AIR: ID, logo, favorite preserved; exact live URL set; outdated bitgravity URL NOT kept
         val vb = outcome1.stations.first { it.id == 42 }
         assertEquals("https://radio.wavespb.com/live/vividhbharati/index.m3u8", vb.url)
         assertEquals("https://example.com/vb.png", vb.logo)
         assertTrue(vb.isFavorite)
-        assertTrue(vb.alternateUrls.contains("https://air.pc.cdn.bitgravity.com/air/live/pbaudio001/playlist.m3u8"))
+        assertFalse(vb.alternateUrls.any { it.contains("bitgravity.com", ignoreCase = true) })
         assertEquals(StreamStatus.UNVERIFIED, vb.status)
 
         // Regional specificity preserved (Mumbai != Delhi)
@@ -197,6 +197,220 @@ class RadioUpgradeTest {
         assertEquals(4, outcome2.stations.size)
         assertEquals(0, outcome2.addedNewAirCount)
         assertEquals(mumbai.id, outcome2.stations.first { it.epgId == "pune_01" }.id)
+    }
+
+    @Test
+    fun `akashvani merger matches by unique EPG ID first and never merges distinct regional AIR stations`() {
+        val existingFmGoldDelhi = Station(
+            id = 51,
+            name = "FM Gold Delhi",
+            slogan = "",
+            location = "Delhi, India",
+            url = "https://air.pc.cdn.bitgravity.com/air/live/pbaudio005/playlist.m3u8",
+            logo = "",
+            color = "#FF7A00",
+            category = "All India Radio",
+            isDynamicAir = true,
+            epgId = "2"
+        )
+        val existingFmGoldMumbai = Station(
+            id = 52,
+            name = "FM Gold Mumbai",
+            slogan = "",
+            location = "Mumbai, India",
+            url = "https://air.pc.cdn.bitgravity.com/air/live/pbaudio006/playlist.m3u8",
+            logo = "",
+            color = "#FF7A00",
+            category = "All India Radio",
+            isDynamicAir = true,
+            epgId = "210"
+        )
+
+        val upstreamJson = """
+            [
+              {
+                "name": "FM Gold National Renamed",
+                "stream_url": "https://d3r9rhourdc02u.cloudfront.net/out/v1/fmgold_delhi.m3u8",
+                "state": "DELHI",
+                "language": "Hindi",
+                "epg_id": 2
+              },
+              {
+                "name": "FM Gold Mumbai",
+                "stream_url": "https://radio.wavespb.com/live/fmgold_mumbai.m3u8",
+                "state": "MAHARASHTRA",
+                "language": "Hindi",
+                "epg_id": "210"
+              },
+              {
+                "name": "VBS Panaji",
+                "stream_url": "https://radio.wavespb.com/live/vbs_panaji_1.m3u8",
+                "state": "GOA",
+                "language": "Konkani",
+                "epg_id": "85"
+              },
+              {
+                "name": "VBS Panaji",
+                "stream_url": "https://radio.wavespb.com/live/vbs_panaji_2.m3u8",
+                "state": "GOA",
+                "language": "Hindi",
+                "epg_id": "302"
+              }
+            ]
+        """.trimIndent()
+
+        val parsed = AkashvaniSyncService.parseAkashvaniJson(upstreamJson)
+        assertEquals(4, parsed.size)
+        assertEquals("2", parsed[0].epgId)
+
+        val merged = StationMerger.mergeAkashvaniIntoStations(
+            baseStations = listOf(existingFmGoldDelhi, existingFmGoldMumbai),
+            akashvaniEntries = parsed
+        )
+
+        // All 4 distinct EPG IDs must exist as separate stations with exact live URLs
+        assertEquals(4, merged.stations.size)
+        val delhi = merged.stations.first { it.id == 51 }
+        val mumbai = merged.stations.first { it.id == 52 }
+        assertEquals("https://d3r9rhourdc02u.cloudfront.net/out/v1/fmgold_delhi.m3u8", delhi.url)
+        assertEquals("https://radio.wavespb.com/live/fmgold_mumbai.m3u8", mumbai.url)
+
+        val panaji85 = merged.stations.first { it.epgId == "85" }
+        val panaji302 = merged.stations.first { it.epgId == "302" }
+        assertNotEquals(panaji85.id, panaji302.id)
+        assertEquals("https://radio.wavespb.com/live/vbs_panaji_1.m3u8", panaji85.url)
+        assertEquals("https://radio.wavespb.com/live/vbs_panaji_2.m3u8", panaji302.url)
+
+        // Pre-play EPG resolver must match exact entry by unique EPG ID even when name changed
+        val resolvedDelhi = StationMerger.findMatchingEntry(existingFmGoldDelhi, parsed)
+        assertEquals("https://d3r9rhourdc02u.cloudfront.net/out/v1/fmgold_delhi.m3u8", resolvedDelhi?.streamUrl)
+    }
+
+    @Test
+    fun `live codito akashvani upstream merges cleanly into bundled stations without EPG collisions and serves valid HLS`() {
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+
+        val req = okhttp3.Request.Builder()
+            .url(AkashvaniSyncService.UPSTREAM_STATIONS_JSON_URL)
+            .header("User-Agent", "WaveRadio/2.0 (Android)")
+            .build()
+
+        val body = try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return
+                resp.body?.string().orEmpty()
+            }
+        } catch (_: Exception) {
+            // Skip live network assertion only if test environment is offline
+            return
+        }
+
+        val liveEntries = AkashvaniSyncService.parseAkashvaniJson(body)
+        assertTrue("Expected > 200 live Akashvani stations from GitHub, got ${liveEntries.size}", liveEntries.size >= 200)
+        assertTrue("All upstream Akashvani stations should have EPG IDs", liveEntries.all { it.epgId.isNotBlank() })
+
+        // Load actual bundled stations.json and merge live GitHub data
+        val stationsFile = listOf(
+            File("src/main/assets/stations.json"),
+            File("app/src/main/assets/stations.json")
+        ).first { it.exists() }
+        val moshi = Moshi.Builder().build()
+        val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        val listType = Types.newParameterizedType(List::class.java, mapType)
+        val rawMaps = moshi.adapter<List<Map<String, Any?>>>(listType).fromJson(stationsFile.readText(Charsets.UTF_8))!!
+        val bundled = rawMaps.map { m ->
+            Station(
+                id = (m["id"] as Number).toInt(),
+                name = (m["name"] as? String).orEmpty(),
+                slogan = (m["slogan"] as? String).orEmpty(),
+                location = (m["location"] as? String).orEmpty(),
+                url = (m["url"] as? String).orEmpty(),
+                logo = (m["logo"] as? String).orEmpty(),
+                color = (m["color"] as? String).orEmpty().ifBlank { "#00F0FF" },
+                category = (m["category"] as? String).orEmpty(),
+                language = (m["language"] as? String).orEmpty(),
+                isDynamicAir = (m["isDynamicAir"] as? Boolean) ?: false,
+                epgId = (m["epgId"] as? String).orEmpty(),
+                stableKey = (m["stableKey"] as? String).orEmpty(),
+                source = (m["source"] as? String).orEmpty().ifBlank { "existing" }
+            )
+        }
+        val nonAirBefore = bundled.filterNot { StationMerger.isAkashvaniStation(it) }.map { it.id to it.url }.toMap()
+
+        val merged = StationMerger.mergeAkashvaniIntoStations(bundled, liveEntries)
+
+        // 1. Every upstream EPG ID must be present in merged stations with its EXACT GitHub stream_url
+        val mergedByEpg = merged.stations.filter { it.epgId.isNotBlank() }.groupBy { it.epgId }
+        for (entry in liveEntries) {
+            val matching = mergedByEpg[entry.epgId]
+            assertTrue("Missing upstream EPG #${entry.epgId} (${entry.name})", !matching.isNullOrEmpty())
+            assertTrue(
+                "EPG #${entry.epgId} (${entry.name}) must use exact live GitHub URL ${entry.streamUrl}",
+                matching!!.any { it.url == entry.streamUrl }
+            )
+        }
+
+        // 2. Every non-AIR channel must remain completely untouched
+        for ((id, originalUrl) in nonAirBefore) {
+            val after = merged.stations.firstOrNull { it.id == id }
+            assertEquals("Non-AIR station #$id URL must be preserved", originalUrl, after?.url)
+        }
+
+        // 3. Verify live HLS manifest + actual audio segment download for both wavespb (302->CloudFront) and CloudFront hosts
+        val samplesToVerify = listOfNotNull(
+            liveEntries.firstOrNull { it.streamUrl.contains("radio.wavespb.com", ignoreCase = true) },
+            liveEntries.firstOrNull { it.streamUrl.contains("cloudfront.net", ignoreCase = true) }
+        )
+        assertTrue("Expected live wavespb and/or cloudfront Akashvani streams", samplesToVerify.isNotEmpty())
+        for (entry in samplesToVerify) {
+            val manifestReq = okhttp3.Request.Builder()
+                .url(entry.streamUrl)
+                .header("User-Agent", "WaveRadio/2.0 (Android; Media3-ExoPlayer)")
+                .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
+                .build()
+            client.newCall(manifestReq).execute().use { resp ->
+                assertEquals("Live HLS playlist for ${entry.name} must return HTTP 200", 200, resp.code)
+                val finalUrl = resp.request.url
+                val playlist = resp.body?.string().orEmpty()
+                assertTrue("Live HLS playlist for ${entry.name} must contain #EXTM3U", playlist.contains("#EXTM3U"))
+
+                // Follow child media playlist if multivariant, then fetch first actual audio segment
+                val firstRef = playlist.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                assertTrue("Playlist for ${entry.name} must reference a media playlist or segment", !firstRef.isNullOrBlank())
+
+                val resolvedStep1 = finalUrl.resolve(firstRef!!)
+                assertTrue("Resolved child URL must be valid", resolvedStep1 != null)
+
+                val segmentUrl = if (firstRef.contains(".m3u8", ignoreCase = true)) {
+                    client.newCall(okhttp3.Request.Builder().url(resolvedStep1!!).build()).execute().use { childResp ->
+                        assertEquals(200, childResp.code)
+                        val childFinal = childResp.request.url
+                        val childBody = childResp.body?.string().orEmpty()
+                        assertTrue(childBody.contains("#EXTM3U"))
+                        val segRef = childBody.lineSequence()
+                            .map { it.trim() }
+                            .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                        assertTrue("Media playlist must contain audio segments", !segRef.isNullOrBlank())
+                        childFinal.resolve(segRef!!)!!
+                    }
+                } else {
+                    resolvedStep1!!
+                }
+
+                client.newCall(okhttp3.Request.Builder().url(segmentUrl).build()).execute().use { segResp ->
+                    assertEquals("Audio segment for ${entry.name} must return HTTP 200", 200, segResp.code)
+                    val bytes = segResp.body?.bytes() ?: ByteArray(0)
+                    assertTrue("Audio segment for ${entry.name} must contain real audio bytes (>1KB)", bytes.size > 1024)
+                }
+            }
+        }
     }
 
     @Test

@@ -2,7 +2,7 @@
   "entities": {
     "CloudUserData": {
       "title": "CloudUserData",
-      "description": "Per-user Wave Radio profile, saved favorite station IDs, listening streaks, and equalizer preferences synced to Firestore.",
+      "description": "Per-user Wave Radio profile, avatar preferences, saved favorite station IDs, listening streaks, and equalizer preferences synced to Firestore.",
       "type": "object",
       "properties": {
         "uid": {
@@ -19,11 +19,27 @@
         },
         "avatarSeed": {
           "type": "string",
-          "description": "Seed string or identifier for the user's avatar."
+          "description": "Legacy seed string or identifier for the user's avatar."
         },
         "email": {
           "type": "string",
           "description": "User account email address (PII, restricted to owner only)."
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Validated Firebase Authentication or cloud profile photo URL (optional, max 1024 chars)."
+        },
+        "avatarType": {
+          "type": "string",
+          "description": "Active avatar source preference: google, preset, custom, or default."
+        },
+        "selectedAvatarId": {
+          "type": "string",
+          "description": "Predefined avatar identifier (aurora, wave, eclipse, or empty)."
+        },
+        "startupAnimation": {
+          "type": "string",
+          "description": "Preferred Wave Radio startup animation mode: classic, wave_motion, none, or empty."
         },
         "favorites": {
           "type": "array",
@@ -87,7 +103,7 @@
       "schema": {
         "$ref": "#/entities/CloudUserData"
       },
-      "description": "Owner-only user profile, favorites, listening stats, and EQ preferences."
+      "description": "Owner-only user profile, avatar preferences, favorites, listening stats, and EQ preferences."
     }
   }
 }

@@ -133,7 +133,7 @@ object MediaCardArtworkRenderer {
         val logoBitmap = stationLogo ?: try {
             val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
             BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_app_logo, opts)
-                ?: BitmapFactory.decodeResource(context.resources, R.drawable.wave_radio_logo, opts)
+                ?: BitmapFactory.decodeResource(context.resources, R.drawable.ic_wave_app_logo, opts)
         } catch (_: Throwable) {
             null
         }

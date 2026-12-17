@@ -2,6 +2,7 @@ package com.example.firebase
 
 import android.util.Log
 import androidx.annotation.Keep
+import androidx.compose.runtime.Immutable
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -11,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
+@Immutable
 sealed interface UserAuthState {
     data object Loading : UserAuthState
     data object SignedOut : UserAuthState
@@ -18,9 +20,45 @@ sealed interface UserAuthState {
         val uid: String,
         val displayName: String,
         val email: String,
-        val photoUrl: String? = null
+        val photoUrl: String? = null,
+        val providerId: String = "google.com"
     ) : UserAuthState
     data class Error(val message: String) : UserAuthState
+}
+
+enum class AvatarType(val id: String) {
+    GOOGLE("google"),
+    PRESET("preset"),
+    CUSTOM("custom"),
+    DEFAULT("default");
+
+    companion object {
+        fun fromId(raw: String?): AvatarType {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.id == normalized } ?: GOOGLE
+        }
+    }
+}
+
+enum class PredefinedAvatar(
+    val id: String,
+    val displayName: String,
+    val subtitle: String
+) {
+    AURORA("aurora", "Aurora", "Purple & blue atmospheric silhouette"),
+    WAVE("wave", "Wave", "Cyan & teal musical waveform"),
+    ECLIPSE("eclipse", "Eclipse", "Charcoal & silver geometric ring");
+
+    companion object {
+        val DEFAULT: PredefinedAvatar = AURORA
+
+        fun fromId(raw: String?): PredefinedAvatar? {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.id == normalized }
+        }
+
+        fun fromIdOrDefault(raw: String?): PredefinedAvatar = fromId(raw) ?: DEFAULT
+    }
 }
 
 sealed interface SyncStatus {
@@ -38,6 +76,10 @@ data class CloudUserData(
     val tagline: String = "",
     val avatarSeed: String = "",
     val email: String = "",
+    val photoURL: String = "",
+    val avatarType: String = AvatarType.GOOGLE.id,
+    val selectedAvatarId: String = PredefinedAvatar.DEFAULT.id,
+    val startupAnimation: String = "",
     val favorites: List<Int> = emptyList(),
     val streakDays: Int = 0,
     val longestStreakDays: Int = 0,

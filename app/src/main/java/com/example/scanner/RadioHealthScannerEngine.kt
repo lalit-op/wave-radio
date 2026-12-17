@@ -537,6 +537,20 @@ class RadioHealthScannerEngine(
         durationSec: Int
     ) {
         var station = initialStation
+        val isAirStation = isAkashvaniStation(station)
+        if (isAirStation) {
+            activeProbes[station.id] = ActiveStationProbe(
+                stationId = station.id,
+                stationName = station.name,
+                phase = "Fetching live Akashvani URL...",
+                elapsedPlaybackSeconds = 0,
+                targetPlaybackSeconds = durationSec,
+                bufferingEvents = 0
+            )
+            publishState(isRunning = true, isPaused = false)
+            station = repository.ensureFreshAkashvaniForPlayback(station, forceRefresh = false)
+        }
+
         activeProbes[station.id] = ActiveStationProbe(
             stationId = station.id,
             stationName = station.name,
@@ -575,22 +589,20 @@ class RadioHealthScannerEngine(
             (mode == ScanMode.DEEP && finalStatus == HealthScanStatus.UNSTABLE)
 
         if (shouldAttemptRepair) {
-            val isAirStation = isAkashvaniStation(station)
             if (isAirStation) {
-                // Step 6: Dynamic AIR verification with shared deduplicated GitHub sync
+                // Step 6: Dynamic AIR verification with shared deduplicated GitHub force-refresh
                 activeProbes[station.id] = ActiveStationProbe(
                     stationId = station.id,
                     stationName = station.name,
-                    phase = "Refreshing live Akashvani...",
+                    phase = "Force-refreshing live Akashvani...",
                     elapsedPlaybackSeconds = 0,
                     targetPlaybackSeconds = durationSec,
                     bufferingEvents = 0
                 )
                 publishState(isRunning = true, isPaused = false)
 
-                refreshAkashvaniSharedWithCooldown()
-                val refreshed = repository.getStationById(station.id)
-                if (refreshed != null && !refreshed.url.equals(station.url, ignoreCase = true)) {
+                val refreshed = refreshAkashvaniStationWithCooldown(station)
+                if (!refreshed.url.equals(station.url, ignoreCase = true) || finalStatus.isFailure()) {
                     station = refreshed
                     val retryAir = silentVerifier.verifyUrlSilently(
                         url = refreshed.url,
@@ -616,8 +628,9 @@ class RadioHealthScannerEngine(
                         repairStatus = "Repaired via live Akashvani GitHub sync"
                         finalAlternates = refreshed.alternateUrls
                     } else {
-                        repairStatus = "Akashvani refreshed — stream still unavailable"
+                        repairStatus = "Akashvani force-refreshed — stream still unavailable"
                         finalFailureReason = retryAir.failureReason.ifBlank { finalFailureReason }
+                        repository.recordPlaybackFailureDiagnostic(station.name, refreshed.url, finalFailureReason)
                     }
                 }
             }
@@ -706,8 +719,9 @@ class RadioHealthScannerEngine(
         )
         records[station.id] = record
 
-        // Push verified / repaired status back into StationRepository (preserving station ID & favorites)
-        val promoted = if (finalStatus == HealthScanStatus.AUTOMATICALLY_REPAIRED) finalUrl else null
+        // Push verified / repaired status back into StationRepository (preserving station ID & favorites).
+        // For AIR stations, never let outdated bundled alternates override the live GitHub stream_url.
+        val promoted = if (finalStatus == HealthScanStatus.AUTOMATICALLY_REPAIRED && !isAirStation) finalUrl else null
         repository.updateStationStatus(
             stationId = station.id,
             status = finalStatus.toStreamStatus(),
@@ -756,14 +770,14 @@ class RadioHealthScannerEngine(
         }
     }
 
-    private suspend fun refreshAkashvaniSharedWithCooldown() {
-        airRefreshMutex.withLock {
+    private suspend fun refreshAkashvaniStationWithCooldown(station: Station): Station {
+        return airRefreshMutex.withLock {
             val now = SystemClock.elapsedRealtime()
-            if (lastForcedAirRefreshMs > 0L && (now - lastForcedAirRefreshMs) < AIR_REFRESH_COOLDOWN_MS) {
-                return
+            val force = lastForcedAirRefreshMs <= 0L || (now - lastForcedAirRefreshMs) >= AIR_REFRESH_COOLDOWN_MS
+            if (force) {
+                lastForcedAirRefreshMs = now
             }
-            lastForcedAirRefreshMs = now
-            repository.syncAkashvani(force = true)
+            repository.ensureFreshAkashvaniForPlayback(station, forceRefresh = force)
         }
     }
 
@@ -976,16 +990,7 @@ class RadioHealthScannerEngine(
         private const val MAX_ALTERNATE_REPAIR_ATTEMPTS = 3
 
         fun isAkashvaniStation(station: Station): Boolean {
-            if (station.isDynamicAir) return true
-            val name = station.name.lowercase()
-            val cat = station.category.lowercase()
-            return cat == "air" ||
-                cat.contains("all india") ||
-                name.contains("akashvani") ||
-                name.contains("vividh bharati") ||
-                name.contains("fm rainbow") ||
-                name.contains("fm gold") ||
-                name.startsWith("air ")
+            return StationMerger.isAkashvaniStation(station)
         }
 
         fun extractHost(url: String): String {

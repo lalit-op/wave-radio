@@ -2,8 +2,10 @@ package com.example.data
 
 import android.content.Context
 import android.util.Log
+import com.example.StartupPerformanceTracker
 import com.example.playback.StationHealthResult
 import com.example.playback.StreamVerifier
+import com.squareup.moshi.JsonReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,10 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okio.buffer
+import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 
 class StationRepository(
     private val context: Context,
@@ -40,30 +45,54 @@ class StationRepository(
     private var airRepairsCount: Int = 0
     private var airMergedUpdatesCount: Int = 0
     private var airUpstreamTotalCount: Int = 0
+    @Volatile
+    private var latestAirEntries: List<AkashvaniEntry> = emptyList()
 
     // Persisted runtime verification/repair overrides keyed by station ID
     private val healthOverrides = HashMap<Int, CachedStationHealth>()
+    // Verified logo-only overrides keyed by station ID (strictly isolated from stream URLs)
+    private val logoOverrides = HashMap<Int, String>()
 
     private val _stations = MutableStateFlow<List<Station>>(emptyList())
     val stations: StateFlow<List<Station>> = _stations.asStateFlow()
+
+    private val _isStationsLoaded = MutableStateFlow(false)
+    val isStationsLoaded: StateFlow<Boolean> = _isStationsLoaded.asStateFlow()
+
+    @Volatile
+    private var stationsById: Map<Int, Station> = emptyMap()
 
     private val _diagnostics = MutableStateFlow(StationSyncDiagnostics())
     val diagnostics: StateFlow<StationSyncDiagnostics> = _diagnostics.asStateFlow()
 
     init {
-        loadStationsSyncOnInit()
+        loadStationsAsyncOnInit()
     }
 
-    private fun loadStationsSyncOnInit() {
-        loadImportReportFromAssets()
-        loadHealthCacheFromDisk()
-        val parsed = loadBundledStationsFromAssets()
-        bundledBaseStations = parsed
-        _stations.value = applyHealthOverrides(parsed)
-        refreshDiagnostics()
+    private fun publishStations(list: List<Station>) {
+        val index = HashMap<Int, Station>(list.size)
+        for (station in list) {
+            index[station.id] = station
+        }
+        stationsById = index
+        _stations.value = list
+    }
 
-        // Overlay cached Akashvani stations immediately on IO thread, then sync live from GitHub
+    /**
+     * Priority 1 (Essential, off-main-thread, zero network):
+     * Streams bundled stations.json via Moshi JsonReader (avoiding 1.1MB String + JSONObject DOM allocation),
+     * merges local health overrides and locally cached Akashvani entries, and immediately marks essential
+     * startup data ready so Home opens without waiting on any network response.
+     */
+    private fun loadStationsAsyncOnInit() {
         repoScope.launch {
+            loadImportReportFromAssets()
+            loadHealthCacheFromDisk()
+            val parsed = loadBundledStationsFromAssets()
+            bundledBaseStations = parsed
+            publishStations(applyHealthOverrides(parsed))
+
+            // Apply locally cached Akashvani entries immediately (zero network latency)
             val cachedAir = akashvaniSyncService.loadCachedStations()
             if (cachedAir.isNotEmpty()) {
                 applyAkashvaniEntries(
@@ -72,7 +101,24 @@ class StationRepository(
                     error = null
                 )
             }
-            syncAkashvani(force = false)
+            _isStationsLoaded.value = true
+            StartupPerformanceTracker.markEssentialDataReady(_stations.value.size)
+
+            // Defer diagnostics refresh until after essential stations are already published to UI
+            refreshDiagnostics()
+        }
+    }
+
+    /**
+     * Priority 2 (Post-Home-interactive):
+     * Triggers an Akashvani background refresh ONLY after Home is visible & interactive and ONLY
+     * if the local cache is stale — guaranteeing zero network downloads during startup.
+     */
+    fun scheduleDeferredAkashvaniSyncIfStale() {
+        repoScope.launch {
+            if (isAkashvaniStale()) {
+                syncAkashvani(force = false)
+            }
         }
     }
 
@@ -113,49 +159,9 @@ class StationRepository(
 
     private fun loadBundledStationsFromAssets(): List<Station> {
         return try {
-            val jsonString = appContext.assets.open("stations.json").bufferedReader().use { it.readText() }
-            val jsonArray = JSONArray(jsonString)
-            val parsedList = ArrayList<Station>(jsonArray.length())
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val logo = obj.optString("logo", obj.optString("image", ""))
-                val altArray = obj.optJSONArray("alternateUrls")
-                val alternates = mutableListOf<String>()
-                if (altArray != null) {
-                    for (j in 0 until altArray.length()) {
-                        val altUrl = altArray.optString(j, "").trim()
-                        if (altUrl.isNotBlank()) alternates.add(altUrl)
-                    }
-                }
-                parsedList.add(
-                    Station(
-                        id = obj.getInt("id"),
-                        name = obj.getString("name"),
-                        slogan = obj.optString("slogan", ""),
-                        location = obj.optString("location", "India"),
-                        url = obj.getString("url"),
-                        logo = logo,
-                        color = obj.optString("color", "#00F0FF"),
-                        category = obj.getString("category"),
-                        isPopular = obj.optBoolean("isPopular", false),
-                        isTrending = obj.optBoolean("isTrending", false),
-                        isFavorite = obj.optBoolean("isFavorite", false),
-                        image = logo,
-                        language = obj.optString("language", ""),
-                        alternateUrls = alternates,
-                        stableKey = obj.optString("stableKey", "existing:${obj.getInt("id")}"),
-                        isDynamicAir = obj.optBoolean("isDynamicAir", false),
-                        epgId = obj.optString("epgId", ""),
-                        epgUrl = obj.optString("epgUrl", ""),
-                        formatHint = obj.optString("formatHint", ""),
-                        source = obj.optString("source", "existing"),
-                        status = StreamStatus.fromWire(obj.optString("status", "UNVERIFIED")),
-                        lastVerifiedAt = obj.optLong("lastVerifiedAt", 0L),
-                        lastStatusNote = obj.optString("lastStatusNote", "")
-                    )
-                )
+            appContext.assets.open("stations.json").use { stream ->
+                parseStationsFromStream(stream)
             }
-            parsedList
         } catch (e: IOException) {
             Log.e(TAG, "Error loading stations.json: ${e.message}")
             emptyList()
@@ -233,18 +239,51 @@ class StationRepository(
 
     private fun applyHealthOverrides(list: List<Station>): List<Station> {
         val snapshot = synchronized(healthOverrides) { healthOverrides.toMap() }
-        if (snapshot.isEmpty()) return list
+        val logoSnap = synchronized(logoOverrides) { logoOverrides.toMap() }
+        if (snapshot.isEmpty() && logoSnap.isEmpty()) return list
         return list.map { station ->
-            val ov = snapshot[station.id] ?: return@map station
-            // Never override a freshly updated Akashvani URL with an older cached URL
-            val usePromoted = !station.isDynamicAir && !ov.promotedUrl.isNullOrBlank()
+            val ov = snapshot[station.id]
+            val logoOv = logoSnap[station.id]
+            if (ov == null && logoOv == null) return@map station
+            // STRICT RULE: Never override a dynamic Akashvani/AIR station URL with a cached or bundled URL
+            val isAir = StationMerger.isAkashvaniStation(station)
+            val usePromoted = ov != null && !isAir && !ov.promotedUrl.isNullOrBlank()
+            val effectiveLogo = logoOv ?: station.logo
             station.copy(
-                url = if (usePromoted) ov.promotedUrl!! else station.url,
-                alternateUrls = if (usePromoted && ov.alternateUrls != null) ov.alternateUrls else station.alternateUrls,
-                status = ov.status,
-                lastVerifiedAt = if (ov.lastVerifiedAt > 0L) ov.lastVerifiedAt else station.lastVerifiedAt,
-                lastStatusNote = ov.lastStatusNote.ifBlank { station.lastStatusNote }
+                url = if (usePromoted) ov!!.promotedUrl!! else station.url,
+                alternateUrls = if (usePromoted && ov?.alternateUrls != null) ov.alternateUrls else station.alternateUrls,
+                logo = effectiveLogo,
+                image = effectiveLogo,
+                status = ov?.status ?: station.status,
+                lastVerifiedAt = if (ov != null && ov.lastVerifiedAt > 0L) ov.lastVerifiedAt else station.lastVerifiedAt,
+                lastStatusNote = if (ov != null && ov.lastStatusNote.isNotBlank()) ov.lastStatusNote else station.lastStatusNote
             )
+        }
+    }
+
+    /**
+     * Applies verified station logo updates WITHOUT modifying streaming URLs, EPG IDs,
+     * dynamic AIR flags, favorites, or health verification states.
+     */
+    fun applyLogoOverrides(overrides: Map<Int, String>) {
+        if (overrides.isEmpty()) return
+        synchronized(logoOverrides) {
+            logoOverrides.putAll(overrides)
+        }
+        val current = _stations.value
+        if (current.isEmpty()) return
+        var changed = false
+        val updated = current.map { st ->
+            val newLogo = overrides[st.id]
+            if (newLogo != null && (st.logo != newLogo || st.image != newLogo)) {
+                changed = true
+                st.copy(logo = newLogo, image = newLogo)
+            } else {
+                st
+            }
+        }
+        if (changed) {
+            publishStations(updated)
         }
     }
 
@@ -256,15 +295,25 @@ class StationRepository(
      * Synchronizes dynamic All India Radio / Akashvani stations from GitHub.
      * Thread-safe via syncMutex; preserves valid cached stations on network failure.
      */
-    suspend fun syncAkashvani(force: Boolean = false): AkashvaniSyncResult = syncMutex.withLock {
+    suspend fun syncAkashvani(
+        force: Boolean = false,
+        maxCacheAgeMs: Long = AkashvaniSyncService.REFRESH_INTERVAL_MS
+    ): AkashvaniSyncResult = syncMutex.withLock {
         _diagnostics.value = _diagnostics.value.copy(isSyncingAir = true, lastAirSyncError = null)
         try {
-            val result = akashvaniSyncService.fetchLiveStations(force = force)
+            val result = akashvaniSyncService.fetchLiveStations(force = force, maxCacheAgeMs = maxCacheAgeMs)
             if (result.entries.isNotEmpty()) {
-                applyAkashvaniEntries(result.entries, result.syncedAt, result.error)
+                latestAirEntries = result.entries
+                applyAkashvaniEntries(
+                    entries = result.entries,
+                    syncedAt = result.syncedAt,
+                    httpStatusCode = result.httpStatusCode,
+                    error = result.error
+                )
             } else {
                 _diagnostics.value = _diagnostics.value.copy(
                     isSyncingAir = false,
+                    lastAirHttpCode = result.httpStatusCode,
                     lastAirSyncError = result.error
                 )
             }
@@ -276,38 +325,118 @@ class StationRepository(
             val err = e.localizedMessage ?: "Akashvani sync failed"
             _diagnostics.value = _diagnostics.value.copy(
                 isSyncingAir = false,
+                lastAirHttpCode = 0,
                 lastAirSyncError = err
             )
-            AkashvaniSyncResult(emptyList(), akashvaniSyncService.getLastSyncTimestamp(), false, err)
+            AkashvaniSyncResult(emptyList(), akashvaniSyncService.getLastSyncTimestamp(), false, 0, err)
         }
+    }
+
+    /**
+     * Fetches the latest upstream Akashvani JSON (using a short 60s shared cache by default,
+     * or forcing an immediate network fetch on playback retry) and resolves the exact current
+     * stream_url returned by GitHub using unique EPG ID matching wherever available.
+     */
+    suspend fun ensureFreshAkashvaniForPlayback(
+        station: Station,
+        forceRefresh: Boolean = false
+    ): Station {
+        val syncResult = syncAkashvani(
+            force = forceRefresh,
+            maxCacheAgeMs = AkashvaniSyncService.PRE_PLAY_CACHE_TTL_MS
+        )
+        val mergedStation = getStationById(station.id) ?: station
+        val entries = syncResult.entries.ifEmpty { latestAirEntries }
+        val matchedEntry = StationMerger.findMatchingEntry(mergedStation, entries)
+
+        val resolvedStation = if (matchedEntry != null) {
+            val exactUrl = matchedEntry.streamUrl
+            val updated = mergedStation.copy(
+                url = exactUrl,
+                epgId = matchedEntry.epgId.ifBlank { mergedStation.epgId },
+                epgUrl = matchedEntry.epgUrl.ifBlank { mergedStation.epgUrl },
+                isDynamicAir = true,
+                formatHint = if (exactUrl.contains(".m3u8", ignoreCase = true)) "HLS" else mergedStation.formatHint
+            )
+            // Keep in-memory station list updated with exact GitHub URL
+            val list = _stations.value.toMutableList()
+            val idx = list.indexOfFirst { it.id == updated.id }
+            if (idx >= 0) {
+                list[idx] = updated
+                publishStations(list)
+            }
+            updated
+        } else {
+            mergedStation
+        }
+
+        _diagnostics.value = _diagnostics.value.copy(
+            lastFetchedAirStationName = resolvedStation.name,
+            lastFetchedAirUrl = resolvedStation.url,
+            lastFetchedAirEpgId = resolvedStation.epgId
+        )
+        return resolvedStation
+    }
+
+    fun recordPlaybackFailureDiagnostic(stationName: String, url: String, reason: String) {
+        _diagnostics.value = _diagnostics.value.copy(
+            lastPlaybackFailureStation = stationName,
+            lastPlaybackFailureUrl = url,
+            lastPlaybackFailureReason = reason,
+            lastPlaybackFailureAt = System.currentTimeMillis()
+        )
+    }
+
+    fun clearPlaybackFailureDiagnostic() {
+        _diagnostics.value = _diagnostics.value.copy(
+            lastPlaybackFailureReason = ""
+        )
     }
 
     private fun applyAkashvaniEntries(
         entries: List<AkashvaniEntry>,
         syncedAt: Long,
+        httpStatusCode: Int = 200,
         error: String?
     ) {
+        latestAirEntries = entries
         val baseWithHealth = applyHealthOverrides(bundledBaseStations)
         val outcome = StationMerger.mergeAkashvaniIntoStations(baseWithHealth, entries)
         airMergedUpdatesCount = outcome.updatedExistingCount
         airRepairsCount = outcome.repairedCount
         airUpstreamTotalCount = entries.size
-        // Keep the latest runtime repairs + Akashvani URL repairs
+        // Keep the latest runtime verification status ONLY when verified after this sync,
+        // and preserve any verified station logo overrides when dynamic AIR URLs change.
+        val logoSnap = synchronized(logoOverrides) { logoOverrides.toMap() }
         val mergedWithLatestHealth = outcome.stations.map { st ->
             val ov = synchronized(healthOverrides) { healthOverrides[st.id] }
-            if (ov != null && st.isDynamicAir && ov.lastVerifiedAt >= syncedAt && syncedAt > 0L) {
-                st.copy(
+            val logoOv = logoSnap[st.id]
+            var next = st
+            if (ov != null && next.isDynamicAir && ov.lastVerifiedAt >= syncedAt && syncedAt > 0L) {
+                next = next.copy(
                     status = ov.status,
                     lastVerifiedAt = ov.lastVerifiedAt,
                     lastStatusNote = ov.lastStatusNote
                 )
-            } else {
-                st
             }
+            if (logoOv != null && (next.logo != logoOv || next.image != logoOv)) {
+                next = next.copy(logo = logoOv, image = logoOv)
+            }
+            next
         }
-        _stations.value = mergedWithLatestHealth
+        publishStations(mergedWithLatestHealth)
+
+        val sampleFetched = entries.firstOrNull()
+        val keepFetchedUrl = _diagnostics.value.lastFetchedAirUrl.ifBlank { sampleFetched?.streamUrl.orEmpty() }
+        val keepFetchedName = _diagnostics.value.lastFetchedAirStationName.ifBlank { sampleFetched?.name.orEmpty() }
+        val keepFetchedEpg = _diagnostics.value.lastFetchedAirEpgId.ifBlank { sampleFetched?.epgId.orEmpty() }
+
         refreshDiagnostics(
             lastAirSyncAt = syncedAt,
+            lastAirHttpCode = httpStatusCode,
+            lastFetchedAirStationName = keepFetchedName,
+            lastFetchedAirUrl = keepFetchedUrl,
+            lastFetchedAirEpgId = keepFetchedEpg,
             isSyncingAir = false,
             lastAirSyncError = error
         )
@@ -315,7 +444,7 @@ class StationRepository(
 
     fun getStationById(stationId: Int): Station? {
         val resolvedId = importReport.idRedirects[stationId] ?: stationId
-        return _stations.value.firstOrNull { it.id == resolvedId }
+        return stationsById[resolvedId] ?: _stations.value.firstOrNull { it.id == resolvedId }
     }
 
     suspend fun resolvePlayableUrl(url: String): String = streamVerifier.resolvePlayableUrl(url)
@@ -345,7 +474,7 @@ class StationRepository(
 
         val nextList = currentList.toMutableList()
         nextList[idx] = updated
-        _stations.value = nextList
+        publishStations(nextList)
 
         if (repaired) {
             runtimeRepairsCount++
@@ -425,6 +554,10 @@ class StationRepository(
     private fun refreshDiagnostics(
         lastAirSyncAt: Long = _diagnostics.value.lastAirSyncAt.takeIf { it > 0L }
             ?: akashvaniSyncService.getLastSyncTimestamp(),
+        lastAirHttpCode: Int = _diagnostics.value.lastAirHttpCode,
+        lastFetchedAirStationName: String = _diagnostics.value.lastFetchedAirStationName,
+        lastFetchedAirUrl: String = _diagnostics.value.lastFetchedAirUrl,
+        lastFetchedAirEpgId: String = _diagnostics.value.lastFetchedAirEpgId,
         isSyncingAir: Boolean = _diagnostics.value.isSyncingAir,
         lastAirSyncError: String? = _diagnostics.value.lastAirSyncError
     ) {
@@ -453,7 +586,11 @@ class StationRepository(
             lastAirSyncAt = lastAirSyncAt,
             airUpstreamCount = airUpstreamTotalCount,
             isSyncingAir = isSyncingAir,
-            lastAirSyncError = lastAirSyncError
+            lastAirSyncError = lastAirSyncError,
+            lastAirHttpCode = lastAirHttpCode,
+            lastFetchedAirStationName = lastFetchedAirStationName,
+            lastFetchedAirUrl = lastFetchedAirUrl,
+            lastFetchedAirEpgId = lastFetchedAirEpgId
         )
     }
 
@@ -527,5 +664,152 @@ class StationRepository(
 
     companion object {
         private const val TAG = "StationRepository"
+
+        private val STATION_FIELD_OPTIONS: JsonReader.Options = JsonReader.Options.of(
+            "id",               // 0
+            "name",             // 1
+            "slogan",           // 2
+            "location",         // 3
+            "url",              // 4
+            "logo",             // 5
+            "image",            // 6
+            "color",            // 7
+            "category",         // 8
+            "isPopular",        // 9
+            "isTrending",       // 10
+            "isFavorite",       // 11
+            "language",         // 12
+            "alternateUrls",    // 13
+            "stableKey",        // 14
+            "isDynamicAir",     // 15
+            "epgId",            // 16
+            "epgUrl",           // 17
+            "formatHint",       // 18
+            "source",           // 19
+            "status",           // 20
+            "lastVerifiedAt",   // 21
+            "lastStatusNote"    // 22
+        )
+
+        /**
+         * Streaming UTF-8 parser for bundled stations.json using Moshi's byte-level JsonReader.
+         * Eliminates allocating the full 1.1MB JSON String + 1,650+ org.json.JSONObject maps during cold start.
+         */
+        fun parseStationsFromStream(inputStream: InputStream): List<Station> {
+            val result = ArrayList<Station>(1700)
+            JsonReader.of(inputStream.source().buffer()).use { reader ->
+                reader.isLenient = true
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    reader.beginObject()
+                    var id = 0
+                    var name = ""
+                    var slogan = ""
+                    var location = "India"
+                    var url = ""
+                    var logo: String? = null
+                    var image: String? = null
+                    var color = "#00F0FF"
+                    var category = ""
+                    var isPopular = false
+                    var isTrending = false
+                    var isFavorite = false
+                    var language = ""
+                    var alternates: List<String> = emptyList()
+                    var stableKey: String? = null
+                    var isDynamicAir = false
+                    var epgId = ""
+                    var epgUrl = ""
+                    var formatHint = ""
+                    var source = "existing"
+                    var statusWire = "UNVERIFIED"
+                    var lastVerifiedAt = 0L
+                    var lastStatusNote = ""
+
+                    while (reader.hasNext()) {
+                        val idx = reader.selectName(STATION_FIELD_OPTIONS)
+                        if (idx == -1) {
+                            reader.skipName()
+                            reader.skipValue()
+                            continue
+                        }
+                        if (reader.peek() == JsonReader.Token.NULL) {
+                            reader.nextNull<Unit>()
+                            continue
+                        }
+                        when (idx) {
+                            0 -> id = reader.nextInt()
+                            1 -> name = reader.nextString()
+                            2 -> slogan = reader.nextString()
+                            3 -> location = reader.nextString()
+                            4 -> url = reader.nextString()
+                            5 -> logo = reader.nextString()
+                            6 -> image = reader.nextString()
+                            7 -> color = reader.nextString()
+                            8 -> category = reader.nextString()
+                            9 -> isPopular = reader.nextBoolean()
+                            10 -> isTrending = reader.nextBoolean()
+                            11 -> isFavorite = reader.nextBoolean()
+                            12 -> language = reader.nextString()
+                            13 -> {
+                                val list = ArrayList<String>(2)
+                                reader.beginArray()
+                                while (reader.hasNext()) {
+                                    if (reader.peek() == JsonReader.Token.NULL) {
+                                        reader.nextNull<Unit>()
+                                    } else {
+                                        val alt = reader.nextString().trim()
+                                        if (alt.isNotBlank()) list.add(alt)
+                                    }
+                                }
+                                reader.endArray()
+                                alternates = if (list.isEmpty()) emptyList() else list
+                            }
+                            14 -> stableKey = reader.nextString()
+                            15 -> isDynamicAir = reader.nextBoolean()
+                            16 -> epgId = reader.nextString()
+                            17 -> epgUrl = reader.nextString()
+                            18 -> formatHint = reader.nextString()
+                            19 -> source = reader.nextString()
+                            20 -> statusWire = reader.nextString()
+                            21 -> lastVerifiedAt = reader.nextLong()
+                            22 -> lastStatusNote = reader.nextString()
+                        }
+                    }
+                    reader.endObject()
+
+                    val resolvedLogo = logo ?: image ?: ""
+                    result.add(
+                        Station(
+                            id = id,
+                            name = name,
+                            slogan = slogan,
+                            location = location,
+                            url = url,
+                            logo = resolvedLogo,
+                            color = color,
+                            category = category,
+                            isPopular = isPopular,
+                            isTrending = isTrending,
+                            isFavorite = isFavorite,
+                            image = resolvedLogo,
+                            language = language,
+                            alternateUrls = alternates,
+                            stableKey = stableKey ?: "existing:$id",
+                            isDynamicAir = isDynamicAir,
+                            epgId = epgId,
+                            epgUrl = epgUrl,
+                            formatHint = formatHint,
+                            source = source,
+                            status = StreamStatus.fromWire(statusWire),
+                            lastVerifiedAt = lastVerifiedAt,
+                            lastStatusNote = lastStatusNote
+                        )
+                    )
+                }
+                reader.endArray()
+            }
+            return result
+        }
     }
 }

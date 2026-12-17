@@ -73,9 +73,11 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.Station
 import com.example.data.StreamStatus
+import com.example.playback.WavePlaybackState
 import com.example.ui.theme.CyberTheme
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -606,23 +608,26 @@ fun HomeScreen(
     onNavigateToStations: () -> Unit,
     onOpenWebsite: () -> Unit = {}
 ) {
-    val context = LocalContext.current
     val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
     val stationsList by viewModel.stations.collectAsState()
     val currentStation by viewModel.currentStation.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
-    val isLoading by viewModel.isLoading.collectAsState()
+    val playbackState by viewModel.playbackState.collectAsState()
+    val playbackPreferences by viewModel.playbackPreferences.collectAsState()
     val userName by viewModel.userName.collectAsState()
     val query by viewModel.searchQuery.collectAsState()
     val filtered by viewModel.filteredStations.collectAsState(initial = emptyList())
     val recentList by viewModel.recentlyPlayedStations.collectAsState(initial = emptyList())
+    val recentSearches by viewModel.recentSearches.collectAsState()
+    val recommendedList by viewModel.recommendedStations.collectAsState()
+    val homeListState = rememberLazyListState()
 
-    // Auto-updating local date & time ticker (ticks every second)
+    // Auto-updating local date & time ticker (minute resolution is battery-friendly & clean)
     var currentTimeCalendar by remember { mutableStateOf(Calendar.getInstance()) }
     LaunchedEffect(Unit) {
         while (isActive) {
             currentTimeCalendar = Calendar.getInstance()
-            delay(1000L)
+            delay(15_000L)
         }
     }
 
@@ -636,26 +641,31 @@ fun HomeScreen(
     }
 
     LazyColumn(
+        state = homeListState,
         modifier = Modifier
             .fillMaxSize()
             .background(CyberTheme.AppBackground)
             .statusBarsPadding()
             .clipToBounds()
-            .padding(horizontal = 24.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 128.dp)
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 160.dp)
     ) {
-        // Welcome header
+        // Brand Header
         item {
-            val headerInfiniteTransition = rememberInfiniteTransition(label = "wave_header_title_anim")
-            val headerGradientOffset by headerInfiniteTransition.animateFloat(
-                initialValue = 0f,
-                targetValue = 600f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 8000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "header_gradient_offset"
-            )
+            val headerGradientOffset = if (playbackPreferences.reduceAnimations) {
+                0f
+            } else {
+                val headerInfiniteTransition = rememberInfiniteTransition(label = "wave_header_title_anim")
+                headerInfiniteTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 600f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 8000, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart
+                    ),
+                    label = "header_gradient_offset"
+                ).value
+            }
             val headerTitleBrush = Brush.linearGradient(
                 colors = listOf(
                     CyberTheme.WaveOrange,
@@ -671,73 +681,237 @@ fun HomeScreen(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_wave_logo),
-                        contentDescription = "Wave Radio Logo",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_wave_app_logo),
+                            contentDescription = "Wave Radio Logo",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "WAVE RADIO",
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Black,
+                        style = androidx.compose.ui.text.TextStyle(brush = headerTitleBrush),
+                        letterSpacing = 1.4.sp
                     )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "WAVE RADIO",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Black,
-                    style = androidx.compose.ui.text.TextStyle(brush = headerTitleBrush),
-                    letterSpacing = 1.5.sp
-                )
+
+                // Compact live status / station count pill
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x16FFFFFF))
+                        .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "$formattedTime • $formattedDate",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = 0.85f)
+                    )
+                }
             }
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Search bar
+        // Compact Greeting Banner (116dp height, clean atmospheric styling)
         item {
-            var searchInput by remember { mutableStateOf("") }
+            val displayName = if (userName.isNotBlank() && userName != "User") userName else "Listener"
+            val fullGreeting = "${timeInfo.greetingHeadline}, $displayName"
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(114.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(CyberTheme.CardBackground)
+                    .border(
+                        width = 1.dp,
+                        brush = Brush.linearGradient(
+                            listOf(
+                                CyberTheme.WaveOrange.copy(alpha = 0.45f),
+                                CyberTheme.WavePink.copy(alpha = 0.35f),
+                                CyberTheme.WaveBlue.copy(alpha = 0.40f)
+                            )
+                        ),
+                        shape = RoundedCornerShape(20.dp)
+                    )
+                    .clickable(enabled = currentStation != null) { onNavigateToPlayer() }
+            ) {
+                TimeAtmosphereCanvas(
+                    period = timeInfo.period,
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(20.dp))
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = fullGreeting,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = timeInfo.greetingSubtext,
+                            fontSize = 12.5.sp,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val statusText = when {
+                            currentStation != null && playbackState == WavePlaybackState.PLAYING ->
+                                "Playing ${currentStation?.name}"
+                            currentStation != null && playbackState.isRecoverableFailure ->
+                                "${currentStation?.name} • ${playbackState.displayLabel}"
+                            currentStation != null ->
+                                "Ready: ${currentStation?.name}"
+                            else -> "${stationsList.size} live stations ready to tune"
+                        }
+                        Text(
+                            text = statusText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (playbackState.isRecoverableFailure) Color(0xFFFF8A80) else CyberTheme.WaveOrange,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (currentStation != null) {
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x880B0D1B))
+                                .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            StationLogoImage(
+                                station = currentStation!!,
+                                thumbnailSizeDp = 54.dp,
+                                shape = RoundedCornerShape(14.dp),
+                                viewModel = viewModel,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // Sleek Search Bar + Recent Searches
+        item {
             val focusManager = LocalFocusManager.current
             OutlinedTextField(
-                value = searchInput,
-                onValueChange = {
-                    searchInput = it
-                    viewModel.setSearchQuery(it)
-                },
+                value = query,
+                onValueChange = { viewModel.setSearchQuery(it) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("home_search_input"),
-                placeholder = { Text("Search stations...", color = CyberTheme.TextMuted) },
+                placeholder = {
+                    Text(
+                        "Search stations, language, region, AIR...",
+                        color = CyberTheme.TextMuted,
+                        fontSize = 13.5.sp
+                    )
+                },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", tint = CyberTheme.WaveOrange) },
                 trailingIcon = {
-                    if (searchInput.isNotEmpty()) {
+                    if (query.isNotEmpty()) {
                         IconButton(onClick = {
-                            searchInput = ""
                             viewModel.setSearchQuery("")
                             focusManager.clearFocus()
                         }) {
-                            Icon(Icons.Default.Clear, contentDescription = "Clear", tint = CyberTheme.TextMuted)
+                            Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = CyberTheme.TextMuted)
                         }
                     }
                 },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                keyboardActions = KeyboardActions(onSearch = {
+                    viewModel.recordRecentSearch(query)
+                    focusManager.clearFocus()
+                }),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = CyberTheme.WaveOrange,
-                    unfocusedBorderColor = Color(0x33FFFFFF),
+                    unfocusedBorderColor = Color(0x28FFFFFF),
                     focusedContainerColor = CyberTheme.CardBackground,
                     unfocusedContainerColor = CyberTheme.CardBackground,
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White
                 ),
-                shape = RoundedCornerShape(24.dp)
+                shape = RoundedCornerShape(20.dp)
             )
-            Spacer(modifier = Modifier.height(20.dp))
+
+            if (query.isEmpty() && recentSearches.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(recentSearches) { recentTerm ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x16FFFFFF))
+                                .border(0.7.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                                .clickable { viewModel.setSearchQuery(recentTerm) }
+                                .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                tint = CyberTheme.TextMuted,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = recentTerm,
+                                fontSize = 11.5.sp,
+                                color = Color.White.copy(alpha = 0.88f)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Remove recent search",
+                                tint = CyberTheme.TextMuted,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clickable { viewModel.removeRecentSearch(recentTerm) }
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
         }
 
         // Search Results List (if searching)
@@ -745,34 +919,37 @@ fun HomeScreen(
             item {
                 Text(
                     text = "Search Results (${filtered.size})",
-                    fontSize = 18.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = accentColor,
-                    modifier = Modifier.padding(bottom = 12.dp)
+                    modifier = Modifier.padding(bottom = 10.dp)
                 )
             }
             if (filtered.isEmpty()) {
                 item {
                     Text(
-                        text = "No stations match your query.",
+                        text = "No stations match \"$query\".",
                         color = CyberTheme.TextMuted,
                         textAlign = TextAlign.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 32.dp)
+                            .padding(vertical = 28.dp)
                     )
                 }
             } else {
                 itemsIndexed(
-                    items = filtered,
+                    items = filtered.take(60),
                     key = { _, station -> station.id }
-                ) { index, station ->
+                ) { _, station ->
                     StationItemRow(
                         station = station,
                         isActive = currentStation?.id == station.id,
                         isPlaying = currentStation?.id == station.id && isPlaying,
                         accentColor = accentColor,
-                        onPlayClick = { viewModel.playStation(station) },
+                        onPlayClick = {
+                            viewModel.recordRecentSearch(query)
+                            viewModel.playStation(station)
+                        },
                         onFavClick = { viewModel.toggleFavorite(station.id) },
                         viewModel = viewModel,
                         showPlayButton = false
@@ -781,496 +958,142 @@ fun HomeScreen(
                 }
             }
         } else {
-            // ============================================================
-            // SINGLE SHARED CONTAINER CARD: GREETING <-> NOW PLAYING <-> PAUSED
-            // The container preserves exact same dimensions, shape, and footprint (210.dp)
-            // with zero vertical layout jump when state transitions occur.
-            // ============================================================
-            item {
-                val displayName = if (userName.isNotBlank() && userName != "User") userName else "HR"
-                val fullGreeting = "${timeInfo.greetingHeadline}, $displayName ${timeInfo.emoji}"
-                val activeStation = currentStation
-                val isCurrentlyPlaying = isPlaying || isLoading
-                val isStationActive = activeStation != null
-
-                // Continuous slow subtle border gradient movement during active playback
-                val infiniteTransition = rememberInfiniteTransition(label = "shared_card_border")
-                val borderPhase by infiniteTransition.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 5000, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart
-                    ),
-                    label = "border_phase"
-                )
-
-                // LIVE badge subtle scale pulse during active playback
-                val livePulseScale by infiniteTransition.animateFloat(
-                    initialValue = 1f,
-                    targetValue = if (isCurrentlyPlaying) 1.14f else 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "live_pulse"
-                )
-
-                // Badge text shifting gradient: Blue -> Cyan -> Green -> Orange -> Pink -> Purple
-                val badgeOffset by infiniteTransition.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 600f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 7000, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart
-                    ),
-                    label = "badge_gradient_offset"
-                )
-                val badgeTextBrush = Brush.linearGradient(
-                    colors = listOf(
-                        Color(0xFF2E6BFF), // Blue
-                        Color(0xFF00E5FF), // Cyan
-                        Color(0xFF00E676), // Green
-                        Color(0xFFFF7A00), // Orange
-                        Color(0xFFFF2E93), // Pink
-                        Color(0xFF9D4EDD), // Purple
-                        Color(0xFF2E6BFF)  // Blue loop
-                    ),
-                    start = Offset(badgeOffset, 0f),
-                    end = Offset(badgeOffset + 240f, 0f),
-                    tileMode = TileMode.Repeated
-                )
-
-                // Artwork subtle edge glow pulse (animated when playing, static & subtle when paused)
-                val artworkGlowAlpha by infiniteTransition.animateFloat(
-                    initialValue = if (isCurrentlyPlaying) 0.35f else 0.15f,
-                    targetValue = if (isCurrentlyPlaying) 0.85f else 0.15f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "artwork_glow"
-                )
-
-                // Border colors: Orange -> Red/Pink -> Purple -> Blue/Cyan
-                val cardBorderBrush = if (isCurrentlyPlaying) {
-                    val colors = listOf(
-                        Color(0xFFFF7A00), // Orange
-                        Color(0xFFFF2E93), // Red/Pink
-                        Color(0xFF9D4EDD), // Purple
-                        Color(0xFF00E5FF), // Blue/Cyan
-                        Color(0xFFFF7A00)
-                    )
-                    Brush.sweepGradient(colors = colors)
-                } else if (isStationActive) {
-                    Brush.horizontalGradient(
-                        listOf(
-                            Color(0xFFFF7A00).copy(alpha = 0.45f),
-                            Color(0xFFFF2E93).copy(alpha = 0.40f),
-                            Color(0xFF9D4EDD).copy(alpha = 0.35f),
-                            Color(0xFF00E5FF).copy(alpha = 0.40f)
+            // Recently Played Horizontal Strip (strictly shown ONLY when real listening history exists)
+            if (recentList.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Recently Played",
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
                         )
-                    )
-                } else {
-                    Brush.linearGradient(
-                        listOf(
-                            Color(0xFFFF7A00).copy(alpha = 0.50f),
-                            Color(0xFFFF2E93).copy(alpha = 0.45f),
-                            Color(0xFF9D4EDD).copy(alpha = 0.40f),
-                            Color(0xFF00E5FF).copy(alpha = 0.45f)
-                        )
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(210.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .clipToBounds()
-                        .background(CyberTheme.CardBackground)
-                        .border(
-                            width = 1.dp,
-                            brush = cardBorderBrush,
-                            shape = RoundedCornerShape(24.dp)
-                        )
-                        .then(
-                            if (isStationActive) {
-                                Modifier.clickable { onNavigateToPlayer() }
-                            } else Modifier
-                        )
-                ) {
-                    // Time-based atmospheric visual artwork (crossfades smoothly between Morning / Afternoon / Evening / Night)
-                    Crossfade(
-                        targetState = timeInfo.period,
-                        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
-                        label = "atmosphere_period_crossfade",
-                        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(24.dp)).clipToBounds()
-                    ) { targetPeriod ->
-                        TimeAtmosphereCanvas(
-                            period = targetPeriod,
-                            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(24.dp)).clipToBounds()
+                        Text(
+                            text = "${recentList.size} stations",
+                            fontSize = 11.5.sp,
+                            color = CyberTheme.TextMuted
                         )
                     }
-
-                    // Content layer padded inside the container (18-20dp horizontal padding)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clipToBounds()
-                            .padding(horizontal = 20.dp, vertical = 16.dp)
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(end = 12.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        // Smooth Crossfade between State 1 (Idle Greeting) and State 2/3 (Now Playing/Paused)
-                        Crossfade(
-                            targetState = isStationActive,
-                            animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
-                            label = "shared_card_crossfade"
-                        ) { hasStation ->
-                            if (hasStation && activeStation != null) {
-                                // ========================================================
-                                // STATE 2 & 3: FULL NOW PLAYING / PAUSED CONTENT
-                                // ========================================================
-                                Column(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    // TOP / MAIN AREA: Station Artwork (Left, 78dp), Station Details, LIVE badge & small waveform (Right)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        // LEFT: Rounded-square station artwork with subtle gradient edge lighting
-                                        val artworkBorderBrush = if (isCurrentlyPlaying) {
-                                            Brush.sweepGradient(
-                                                listOf(
-                                                    CyberTheme.WaveOrange,
-                                                    CyberTheme.WavePink,
-                                                    CyberTheme.WavePurple,
-                                                    CyberTheme.WaveBlue,
-                                                    CyberTheme.WaveOrange
-                                                )
-                                            )
-                                        } else {
-                                            Brush.linearGradient(
-                                                listOf(
-                                                    CyberTheme.WavePink.copy(alpha = 0.40f),
-                                                    CyberTheme.WaveBlue.copy(alpha = 0.25f)
-                                                )
-                                            )
-                                        }
-
-                                        Box(
-                                            modifier = Modifier
-                                                .size(78.dp)
-                                                .clip(RoundedCornerShape(18.dp))
-                                                .background(Color(0xFF0D0F18))
-                                                .border(
-                                                    width = 1.5.dp,
-                                                    brush = artworkBorderBrush,
-                                                    shape = RoundedCornerShape(18.dp)
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            AsyncImage(
-                                                model = ImageRequest.Builder(context)
-                                                    .data(activeStation.logo)
-                                                    .crossfade(true)
-                                                    .build(),
-                                                contentDescription = activeStation.name,
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentScale = ContentScale.Crop
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.width(14.dp))
-
-                                        // CENTER: Station Name, LIVE badge, Station description, Small animated waveform
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.Center
-                                        ) {
-                                            Text(
-                                                text = activeStation.name,
-                                                fontSize = 16.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color.White,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-
-                                            Spacer(modifier = Modifier.height(3.dp))
-
-                                            // Status badge: LIVE (pulsing crimson/orange) or PAUSED (subtle glass) + Category
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                if (isCurrentlyPlaying) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(
-                                                                Brush.linearGradient(
-                                                                    listOf(
-                                                                        CyberTheme.WaveOrange.copy(alpha = 0.25f),
-                                                                        CyberTheme.WavePink.copy(alpha = 0.25f)
-                                                                    )
-                                                                )
-                                                            )
-                                                            .border(
-                                                                0.7.dp,
-                                                                CyberTheme.WavePink.copy(alpha = 0.65f),
-                                                                RoundedCornerShape(8.dp)
-                                                            )
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                                        horizontalArrangement = Arrangement.spacedBy(3.5.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .scale(livePulseScale)
-                                                                .clip(CircleShape)
-                                                                .background(CyberTheme.WaveOrange)
-                                                        )
-                                                        Text(
-                                                            text = if (isLoading) "BUFFERING" else "LIVE",
-                                                            fontSize = 9.sp,
-                                                            fontWeight = FontWeight.ExtraBold,
-                                                            color = Color.White,
-                                                            letterSpacing = 0.5.sp
-                                                        )
-                                                    }
-                                                } else {
-                                                    Text(
-                                                        text = "PAUSED",
-                                                        fontSize = 9.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = CyberTheme.TextMuted,
-                                                        letterSpacing = 0.5.sp,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(Color(0x22FFFFFF))
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                                    )
-                                                }
-
-                                                // Category tag
-                                                Text(
-                                                    text = activeStation.category,
-                                                    fontSize = 10.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = CyberTheme.WaveOrange.copy(alpha = 0.95f),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-
-                                            Spacer(modifier = Modifier.height(3.dp))
-
-                                            // Station description & location metadata
-                                            val stationDesc = when {
-                                                activeStation.slogan.isNotBlank() -> activeStation.slogan
-                                                activeStation.location.isNotBlank() -> "AIR • ${activeStation.location}"
-                                                else -> "National Radio Service"
-                                            }
-                                            Text(
-                                                text = stationDesc,
-                                                fontSize = 11.sp,
-                                                color = CyberTheme.TextMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-
-                                            Spacer(modifier = Modifier.height(5.dp))
-
-                                            // Small animated waveform
-                                            AnimatedAudioWaveform(
-                                                isPlaying = isCurrentlyPlaying,
-                                                barCount = 18,
-                                                maxBarHeight = 12.dp,
-                                                barWidth = 2.5.dp,
-                                                barSpacing = 3.dp
-                                            )
-                                        }
-                                    }
-
-                                    // BOTTOM: Hexagonal Previous button, Large hexagonal Pause button, Hexagonal Next button
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center
-                                    ) {
-                                        HexagonalControlButton(
-                                            icon = Icons.Default.SkipPrevious,
-                                            contentDescription = "Previous Station",
-                                            onClick = { viewModel.prevStation() },
-                                            size = 38.dp,
-                                            iconSize = 19.dp,
-                                            isPrimary = false
-                                        )
-
-                                        Spacer(modifier = Modifier.width(24.dp))
-
-                                        HexagonalControlButton(
-                                            icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                            contentDescription = if (isPlaying) "Pause" else "Play",
-                                            onClick = { viewModel.togglePlayPause() },
-                                            size = 48.dp,
-                                            iconSize = 24.dp,
-                                            isPrimary = true,
-                                            isLoading = isLoading
-                                        )
-
-                                        Spacer(modifier = Modifier.width(24.dp))
-
-                                        HexagonalControlButton(
-                                            icon = Icons.Default.SkipNext,
-                                            contentDescription = "Next Station",
-                                            onClick = { viewModel.nextStation() },
-                                            size = 38.dp,
-                                            iconSize = 19.dp,
-                                            isPrimary = false
-                                        )
-                                    }
-                                }
-                            } else {
-                                // ========================================================
-                                // STATE 1: IDLE GREETING CONTENT (REFERENCE DIMENSIONS)
-                                // ========================================================
-                                Column(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    // TOP ROW: WAVE RADIO BADGE (LEFT) + DATE & TIME GLASS BOX (RIGHT)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        // Left: WAVE RADIO pill badge
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(20.dp))
-                                                .background(Color(0x38000000))
-                                                .border(
-                                                    width = 1.dp,
-                                                    brush = Brush.linearGradient(
-                                                        listOf(
-                                                            Color(0xFF2E6BFF).copy(alpha = 0.50f),
-                                                            Color(0xFF00E5FF).copy(alpha = 0.45f),
-                                                            Color(0xFFFF7A00).copy(alpha = 0.50f),
-                                                            Color(0xFFFF2E93).copy(alpha = 0.50f)
-                                                        )
-                                                    ),
-                                                    shape = RoundedCornerShape(20.dp)
-                                                )
-                                                .padding(horizontal = 16.dp, vertical = 7.dp)
-                                        ) {
-                                            Text(
-                                                text = "WAVE RADIO",
-                                                fontSize = 19.sp,
-                                                fontWeight = FontWeight.Black,
-                                                style = androidx.compose.ui.text.TextStyle(brush = badgeTextBrush),
-                                                letterSpacing = 1.5.sp
-                                            )
-                                        }
-
-                                        // Right: Clean premium glass date/time box
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(Color(0x38000000))
-                                                .border(
-                                                    width = 1.dp,
-                                                    brush = Brush.linearGradient(
-                                                        listOf(
-                                                            Color(0xFFFF7A00).copy(alpha = 0.40f),
-                                                            Color(0xFFFF2E93).copy(alpha = 0.35f),
-                                                            Color(0xFF00E5FF).copy(alpha = 0.40f)
-                                                        )
-                                                    ),
-                                                    shape = RoundedCornerShape(12.dp)
-                                                )
-                                                .padding(horizontal = 12.dp, vertical = 5.dp)
-                                        ) {
-                                            Column(
-                                                horizontalAlignment = Alignment.End
-                                            ) {
-                                                Text(
-                                                    text = formattedDate,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = Color.White.copy(alpha = 0.85f),
-                                                    letterSpacing = 0.3.sp
-                                                )
-                                                Text(
-                                                    text = formattedTime,
-                                                    fontSize = 13.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = Color.White,
-                                                    letterSpacing = 0.4.sp
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    // MAIN GREETING & SUBTEXT (Sharing exact left alignment with badge)
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalAlignment = Alignment.Start
-                                    ) {
-                                        Text(
-                                            text = fullGreeting,
-                                            fontSize = 20.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-
-                                        Spacer(modifier = Modifier.height(6.dp))
-
-                                        Text(
-                                            text = timeInfo.greetingSubtext,
-                                            fontSize = 13.sp,
-                                            color = CyberTheme.TextMuted,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Text(
-                                            text = timeInfo.greetingMotto,
-                                            fontSize = 12.sp,
-                                            color = CyberTheme.TextMuted.copy(alpha = 0.85f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-
-                                    // BOTTOM ROW: SYMMETRICAL ANIMATED AUDIO-WAVEFORM & TAGLINE (HORIZONTALLY BALANCED)
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 4.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        DecorativeMusicBarsTag(
-                                            accentColor = CyberTheme.WaveOrange
-                                        )
-                                    }
-                                }
+                        items(recentList.take(12), key = { it.id }) { recent ->
+                            val isActiveRecent = currentStation?.id == recent.id
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (isActiveRecent) CyberTheme.CardHover else CyberTheme.CardBackground)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isActiveRecent) accentColor else Color(0x12FFFFFF),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                    .clickable { viewModel.playStation(recent) }
+                                    .padding(8.dp)
+                            ) {
+                                StationLogoImage(
+                                    station = recent,
+                                    thumbnailSizeDp = 58.dp,
+                                    shape = RoundedCornerShape(12.dp),
+                                    viewModel = viewModel,
+                                    modifier = Modifier.size(58.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = recent.name,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isActiveRecent) accentColor else Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = recent.category,
+                                    fontSize = 9.5.sp,
+                                    color = CyberTheme.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(18.dp))
                 }
-                Spacer(modifier = Modifier.height(22.dp))
             }
 
             // Quick Category selector
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Explore Categories",
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "See all (${stationsList.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CyberTheme.WaveOrange,
+                        modifier = Modifier.clickable { onNavigateToStations() }
+                    )
+                }
+                val categories = STATION_CATEGORIES_LIST
+                val activeCat by viewModel.activeCategory.collectAsState()
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(end = 16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    itemsIndexed(categories) { _, cat ->
+                        val isSelected = activeCat == cat ||
+                            (cat == "All Stations" && (activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) accentColor.copy(alpha = 0.2f) else CyberTheme.CardBackground)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) accentColor else Color(0x10FFFFFF),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .clickable {
+                                    viewModel.setActiveCategory(cat)
+                                    onNavigateToStations()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("home_category_chip_${cat.lowercase().replace(" ", "_")}")
+                        ) {
+                            Text(
+                                text = cat,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (isSelected) accentColor else Color.White
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+
+            // Honest Personalized Recommendations (derived from listening history & favourites)
             item {
                 Row(
                     modifier = Modifier
@@ -1279,90 +1102,27 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Explore Categories",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "${stationsList.size} Stations",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = CyberTheme.WaveOrange
-                    )
-                }
-                val categories = STATION_CATEGORIES_LIST
-                val activeCat by viewModel.activeCategory.collectAsState()
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(end = 24.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    itemsIndexed(categories) { _, cat ->
-                        val isSelected = activeCat == cat ||
-                            (cat == "All Stations" && (activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (isSelected) accentColor.copy(alpha = 0.2f) else CyberTheme.CardBackground)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) accentColor else Color(0x0EFFFFFF),
-                                    RoundedCornerShape(16.dp)
-                                )
-                                .clickable {
-                                    viewModel.setActiveCategory(cat)
-                                    onNavigateToStations()
-                                }
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                                .testTag("home_category_chip_${cat.lowercase().replace(" ", "_")}")
-                        ) {
-                            Text(
-                                text = cat,
-                                fontSize = 13.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                color = if (isSelected) accentColor else Color.White
-                            )
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-            }
-
-            // Trending / Recommended list
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Trending Now 🔥",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(accentColor.copy(alpha = 0.15f))
-                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
+                    Column {
                         Text(
-                            text = "Top 8",
-                            fontSize = 11.sp,
+                            text = if (recentList.isNotEmpty()) "Recommended For You" else "Featured Stations",
+                            fontSize = 16.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = accentColor
+                            color = Color.White
+                        )
+                        Text(
+                            text = if (recentList.isNotEmpty()) {
+                                "Based on your listening & saved genres"
+                            } else {
+                                "Verified and popular live radio channels"
+                            },
+                            fontSize = 11.sp,
+                            color = CyberTheme.TextMuted
                         )
                     }
                 }
             }
 
-            val displayList = stationsList.filter { it.isTrending }.take(8).ifEmpty { stationsList.take(8) }
+            val displayList = recommendedList.ifEmpty { stationsList.take(10) }
 
             itemsIndexed(
                 items = displayList,
@@ -1404,6 +1164,9 @@ fun StationsScreen(
 
     val filteredList by viewModel.filteredStations.collectAsState(initial = emptyList())
     val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
+    val statusFilter by viewModel.statusFilter.collectAsState()
+    val sortOrder by viewModel.stationSortOrder.collectAsState()
+    val listState = rememberLazyListState()
 
     Column(
         modifier = Modifier
@@ -1412,7 +1175,7 @@ fun StationsScreen(
             .statusBarsPadding()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
         // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1438,7 +1201,7 @@ fun StationsScreen(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "All Stations", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(text = "Stations", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val totalStationCount = viewModel.stations.collectAsState().value.size
                     val isAllSelected = activeCat == "All" || activeCat == "All Channels" || activeCat == "All Stations"
                     val subtitle = if (searchQuery.isNotEmpty()) {
@@ -1450,7 +1213,7 @@ fun StationsScreen(
                     }
                     Text(
                         text = subtitle,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = accentColor,
                         maxLines = 1,
@@ -1491,7 +1254,7 @@ fun StationsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Search Bar
         OutlinedTextField(
@@ -1504,7 +1267,7 @@ fun StationsScreen(
                 Text(
                     text = "Search name, language, category, location...",
                     color = CyberTheme.TextMuted,
-                    fontSize = 14.sp
+                    fontSize = 13.5.sp
                 )
             },
             leadingIcon = {
@@ -1537,10 +1300,74 @@ fun StationsScreen(
                 cursorColor = accentColor
             ),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() })
+            keyboardActions = KeyboardActions(onSearch = {
+                viewModel.recordRecentSearch(searchQuery)
+                focusManager.clearFocus()
+            })
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Health Status Filters & Sort Order Chips
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(StationStatusFilter.entries) { filter ->
+                val selected = statusFilter == filter
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) accentColor.copy(alpha = 0.22f) else Color(0x14FFFFFF))
+                        .border(1.dp, if (selected) accentColor else Color(0x18FFFFFF), RoundedCornerShape(12.dp))
+                        .clickable { viewModel.setStatusFilter(filter) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("stations_filter_${filter.name.lowercase()}")
+                ) {
+                    Text(
+                        text = filter.label,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) accentColor else Color.White.copy(alpha = 0.85f)
+                    )
+                }
+            }
+
+            item {
+                val nextSort = when (sortOrder) {
+                    StationSortOrder.DEFAULT -> StationSortOrder.NAME_ASC
+                    StationSortOrder.NAME_ASC -> StationSortOrder.VERIFIED_FIRST
+                    StationSortOrder.VERIFIED_FIRST -> StationSortOrder.DEFAULT
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x1C00E5FF))
+                        .border(1.dp, Color(0x5500E5FF), RoundedCornerShape(12.dp))
+                        .clickable { viewModel.setStationSortOrder(nextSort) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("stations_sort_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Sort,
+                        contentDescription = "Sort stations",
+                        tint = Color(0xFF00E5FF),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Sort: ${sortOrder.label}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF00E5FF)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         // Category Tab Row
         val categories = STATION_CATEGORIES_LIST
@@ -1574,18 +1401,30 @@ fun StationsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Station Listing (either in LazyColumn or LazyVerticalGrid)
         if (filteredList.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(text = "No stations found", color = CyberTheme.TextMuted)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(text = "No stations match current filters", color = CyberTheme.TextMuted)
+                    if (statusFilter != StationStatusFilter.ALL || searchQuery.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextButton(onClick = {
+                            viewModel.setStatusFilter(StationStatusFilter.ALL)
+                            viewModel.setSearchQuery("")
+                        }) {
+                            Text("Reset Filters", color = accentColor, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         } else {
             if (viewStyle == "list") {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(bottom = 120.dp)
+                    contentPadding = PaddingValues(bottom = 160.dp)
                 ) {
                     itemsIndexed(
                         items = filteredList,
@@ -1607,7 +1446,7 @@ fun StationsScreen(
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 150.dp),
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(bottom = 120.dp),
+                    contentPadding = PaddingValues(bottom = 160.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -1740,6 +1579,8 @@ fun FavoritesScreen(
 ) {
     val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
     val favoriteList by viewModel.favoriteStations.collectAsState(initial = emptyList())
+    val recentList by viewModel.recentlyPlayedStations.collectAsState(initial = emptyList())
+    val favSortOrder by viewModel.favoritesSortOrder.collectAsState()
     val currentStation by viewModel.currentStation.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val glassStyle by viewModel.glassStyle.collectAsState()
@@ -1747,13 +1588,21 @@ fun FavoritesScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isGridView by remember { mutableStateOf(false) }
 
-    // Filter favorites if user types in search
-    val filteredFavorites = remember(favoriteList, searchQuery) {
-        if (searchQuery.isBlank()) favoriteList
+    // Filter & sort favorites cleanly
+    val filteredFavorites = remember(favoriteList, recentList, searchQuery, favSortOrder) {
+        val base = if (searchQuery.isBlank()) favoriteList
         else favoriteList.filter {
             it.name.contains(searchQuery, ignoreCase = true) ||
-                    it.category.contains(searchQuery, ignoreCase = true) ||
-                    it.location.contains(searchQuery, ignoreCase = true)
+                it.category.contains(searchQuery, ignoreCase = true) ||
+                it.location.contains(searchQuery, ignoreCase = true)
+        }
+        when (favSortOrder) {
+            FavoritesSortOrder.RECENTLY_ADDED -> base
+            FavoritesSortOrder.NAME_ASC -> base.sortedBy { it.name.lowercase() }
+            FavoritesSortOrder.RECENTLY_PLAYED -> {
+                val recentRank = recentList.mapIndexed { idx, s -> s.id to idx }.toMap()
+                base.sortedBy { recentRank[it.id] ?: Int.MAX_VALUE }
+            }
         }
     }
 
@@ -1939,6 +1788,34 @@ fun FavoritesScreen(
                         .fillMaxWidth()
                         .padding(bottom = 12.dp)
                 )
+            }
+
+            // Favorites Sorting Chips (Recently Added / Name A-Z / Recently Played)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                items(FavoritesSortOrder.entries) { order ->
+                    val selected = favSortOrder == order
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) accentColor.copy(alpha = 0.22f) else Color(0x14FFFFFF))
+                            .border(1.dp, if (selected) accentColor else Color(0x1AFFFFFF), RoundedCornerShape(12.dp))
+                            .clickable { viewModel.setFavoritesSortOrder(order) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("favorites_sort_${order.name.lowercase()}")
+                    ) {
+                        Text(
+                            text = order.label,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) accentColor else Color.White.copy(alpha = 0.85f)
+                        )
+                    }
+                }
             }
 
             // Quick Shuffle / Play All Banner with Blue & Yellow Gradient Touch
@@ -2345,13 +2222,10 @@ fun FavoriteGridCard(
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color(0xFF151828))
             ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(station.image)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = station.name,
-                    contentScale = ContentScale.Crop,
+                StationLogoImage(
+                    station = station,
+                    thumbnailSizeDp = 140.dp,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -2495,13 +2369,10 @@ fun FavoriteListCard(
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xFF151828))
         ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(station.logo)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = station.name,
-                contentScale = ContentScale.Crop,
+            StationLogoImage(
+                station = station,
+                thumbnailSizeDp = 56.dp,
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -2591,8 +2462,10 @@ fun StationItemRow(
     viewModel: MainViewModel,
     showPlayButton: Boolean = false
 ) {
-    val context = LocalContext.current
     val isFav by viewModel.isFavorite(station.id).collectAsState(initial = false)
+    val playbackState by viewModel.playbackState.collectAsState()
+    val playbackPreferences by viewModel.playbackPreferences.collectAsState()
+    val compact = playbackPreferences.compactStationCards
 
     val rowBorderModifier = if (isActive) {
         Modifier.border(
@@ -2615,27 +2488,25 @@ fun StationItemRow(
             .background(if (isActive) CyberTheme.CardHover else CyberTheme.CardBackground)
             .then(rowBorderModifier)
             .clickable { onPlayClick() }
-            .padding(12.dp),
+            .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(station.logo)
-                .crossfade(true)
-                .build(),
-            contentDescription = station.name,
+        val logoSize = if (compact) 44.dp else 52.dp
+        StationLogoImage(
+            station = station,
+            thumbnailSizeDp = logoSize,
+            shape = RoundedCornerShape(12.dp),
+            viewModel = viewModel,
             modifier = Modifier
-                .size(54.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .size(logoSize)
                 .border(
                     width = if (isActive) 1.5.dp else 1.dp,
                     brush = if (isActive) Brush.linearGradient(CyberTheme.WaveGradientColors) else Brush.linearGradient(listOf(Color(0x11FFFFFF), Color(0x11FFFFFF))),
                     shape = RoundedCornerShape(12.dp)
-                ),
-            contentScale = ContentScale.Crop
+                )
         )
 
-        Spacer(modifier = Modifier.width(14.dp))
+        Spacer(modifier = Modifier.width(12.dp))
 
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -2644,7 +2515,7 @@ fun StationItemRow(
             ) {
                 Text(
                     text = station.name,
-                    fontSize = 15.sp,
+                    fontSize = if (compact) 14.sp else 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (isActive) CyberTheme.WaveOrange else Color.White,
                     maxLines = 1,
@@ -2652,40 +2523,40 @@ fun StationItemRow(
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
-                if (isActive && isPlaying) {
+                if (isActive) {
+                    val activeBadgeText = when {
+                        isPlaying && playbackState == WavePlaybackState.PLAYING -> "LIVE"
+                        playbackState.isLoadingOrRecovering -> playbackState.displayLabel.uppercase()
+                        playbackState.isRecoverableFailure -> "UNAVAILABLE"
+                        else -> "SELECTED"
+                    }
+                    val activeBadgeColor = when {
+                        isPlaying && playbackState == WavePlaybackState.PLAYING -> Color(0xFF00E676)
+                        playbackState.isRecoverableFailure -> Color(0xFFFF5252)
+                        else -> CyberTheme.WaveOrange
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(
-                                        CyberTheme.WaveOrange.copy(alpha = 0.35f),
-                                        CyberTheme.WavePink.copy(alpha = 0.35f)
-                                    )
-                                )
-                            )
-                            .border(
-                                0.6.dp,
-                                CyberTheme.WavePink.copy(alpha = 0.70f),
-                                RoundedCornerShape(6.dp)
-                            )
+                            .background(activeBadgeColor.copy(alpha = 0.22f))
+                            .border(0.6.dp, activeBadgeColor.copy(alpha = 0.70f), RoundedCornerShape(6.dp))
                             .padding(horizontal = 5.dp, vertical = 1.5.dp)
                     ) {
                         Text(
-                            text = "LIVE",
-                            fontSize = 8.5.sp,
+                            text = activeBadgeText,
+                            fontSize = 8.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = Color.White,
+                            color = activeBadgeColor,
                             letterSpacing = 0.5.sp
                         )
                     }
                 }
             }
 
-            if (station.slogan.isNotBlank()) {
+            if (!compact && station.slogan.isNotBlank()) {
                 Text(
                     text = station.slogan,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     color = CyberTheme.TextMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -2695,7 +2566,6 @@ fun StationItemRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                // Honest compact stream health indicator dot
                 val statusDotColor = when (station.status) {
                     StreamStatus.VERIFIED_WORKING -> Color(0xFF00E676)
                     StreamStatus.CONNECTING -> Color(0xFF00E5FF)
@@ -2743,12 +2613,11 @@ fun StationItemRow(
             }
         }
 
-        // Animated Favorite Button
         AnimatedFavoriteButton(
             isFavorite = isFav,
             onToggle = onFavClick,
-            buttonSize = 36.dp,
-            iconSize = 18.dp
+            buttonSize = 40.dp,
+            iconSize = 19.dp
         )
     }
 }
@@ -2786,14 +2655,12 @@ fun StationGridItem(
                 .aspectRatio(1f)
                 .clip(RoundedCornerShape(12.dp))
         ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(station.logo)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = station.name,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+            StationLogoImage(
+                station = station,
+                thumbnailSizeDp = 140.dp,
+                shape = RoundedCornerShape(12.dp),
+                viewModel = viewModel,
+                modifier = Modifier.fillMaxSize()
             )
 
             // Overlays
@@ -4023,16 +3890,12 @@ fun PlayerEmptyState(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(recStation.image)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = recStation.name,
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(RoundedCornerShape(12.dp)),
-                                contentScale = ContentScale.Crop
+                            StationLogoImage(
+                                station = recStation,
+                                thumbnailSizeDp = 50.dp,
+                                shape = RoundedCornerShape(12.dp),
+                                viewModel = viewModel,
+                                modifier = Modifier.size(50.dp)
                             )
 
                             Spacer(modifier = Modifier.width(14.dp))
@@ -4248,14 +4111,11 @@ fun StationLogoEdgeLight(
                 .background(Color(0xFF10121D)),
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(station.logo)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = station.name,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+            StationLogoImage(
+                station = station,
+                thumbnailSizeDp = 240.dp,
+                shape = cardShape,
+                modifier = Modifier.fillMaxSize()
             )
         }
     }
@@ -4274,18 +4134,18 @@ fun PlayerScreen(
     val context = LocalContext.current
     val currentStation by viewModel.currentStation.collectAsState()
     val allStations by viewModel.stations.collectAsState()
+    val recommendedStations by viewModel.recommendedStations.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val playbackState by viewModel.playbackState.collectAsState()
     val playbackError by viewModel.playbackErrorMessage.collectAsState()
     val sessionSeconds by viewModel.playbackSessionSeconds.collectAsState()
     val volume by viewModel.volume.collectAsState()
     val isFav by viewModel.isFavorite(currentStation?.id ?: -1).collectAsState(initial = false)
-    val activeAudioDevice by viewModel.activeAudioDevice.collectAsState()
     val sleepTimerMins by viewModel.sleepTimerRemaining.collectAsState()
     val isShuffle by viewModel.isShuffleEnabled.collectAsState()
     val isRepeat by viewModel.isRepeatEnabled.collectAsState()
 
-    var showAudioDeviceSheet by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var isNotified by remember { mutableStateOf(false) }
@@ -4366,22 +4226,11 @@ fun PlayerScreen(
         end = endOffset
     )
 
-    if (showAudioDeviceSheet) {
-        NearbyAudioDeviceSheet(
-            viewModel = viewModel,
-            onDismiss = { showAudioDeviceSheet = false }
-        )
-    }
-
     if (showOptionsSheet && station != null) {
         PlayerOptionsBottomSheet(
             station = station,
             viewModel = viewModel,
-            onDismiss = { showOptionsSheet = false },
-            onOpenAudioOutput = {
-                showOptionsSheet = false
-                showAudioDeviceSheet = true
-            }
+            onDismiss = { showOptionsSheet = false }
         )
     }
 
@@ -4553,12 +4402,47 @@ fun PlayerScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = "Verified Station",
-                                    tint = Color(0xFF00FF88),
-                                    modifier = Modifier.size(20.dp)
+                                if (station.status == StreamStatus.VERIFIED_WORKING) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = "Verified Station",
+                                        tint = Color(0xFF00FF88),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+
+                            // Honest live playback status pill
+                            val statusColor = when {
+                                playbackState == WavePlaybackState.PLAYING -> Color(0xFF00E676)
+                                playbackState.isRecoverableFailure -> Color(0xFFFF5252)
+                                playbackState.isLoadingOrRecovering -> CyberTheme.WaveOrange
+                                else -> CyberTheme.TextMuted
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(statusColor.copy(alpha = 0.16f))
+                                    .border(0.8.dp, statusColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusColor)
+                                )
+                                Text(
+                                    text = playbackState.displayLabel.uppercase(),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.9.sp,
+                                    color = statusColor
                                 )
                             }
 
@@ -4569,9 +4453,9 @@ fun PlayerScreen(
                                 if (station.slogan.isNotBlank()) {
                                     append(station.slogan)
                                 } else {
-                                    append("All India Radio (AIR)")
+                                    append(station.category.ifBlank { "Live Radio" })
                                 }
-                                if (station.category.isNotBlank()) {
+                                if (station.category.isNotBlank() && station.slogan.isNotBlank()) {
                                     append(" • ")
                                     append(station.category)
                                 }
@@ -4584,7 +4468,7 @@ fun PlayerScreen(
                                 textAlign = TextAlign.Center
                             )
 
-                            Spacer(modifier = Modifier.height(16.dp))
+                            Spacer(modifier = Modifier.height(14.dp))
 
                             // Metadata Tags: Only Category and Place
                             Row(
@@ -4605,7 +4489,7 @@ fun PlayerScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(20.dp))
+                        Spacer(modifier = Modifier.height(18.dp))
                     }
 
                     // ============================================================
@@ -4622,7 +4506,7 @@ fun PlayerScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 20.dp),
+                                    .padding(bottom = 18.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(Icons.Default.VolumeDown, contentDescription = "Volume", tint = CyberTheme.TextMuted, modifier = Modifier.size(20.dp))
@@ -4642,6 +4526,7 @@ fun PlayerScreen(
                             }
 
                             // Primary Playback Transport Control Row (Geometric Hexagonal Controls)
+                            val isFailure = playbackState.isRecoverableFailure
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.Center,
@@ -4651,6 +4536,7 @@ fun PlayerScreen(
                                     icon = Icons.Default.SkipPrevious,
                                     contentDescription = "Previous Station",
                                     onClick = { viewModel.prevStation() },
+                                    modifier = Modifier.testTag("player_prev_button"),
                                     size = 50.dp,
                                     iconSize = 26.dp,
                                     isPrimary = false
@@ -4658,15 +4544,26 @@ fun PlayerScreen(
 
                                 Spacer(modifier = Modifier.width(24.dp))
 
-                                // Hexagonal Play/Pause Button
                                 HexagonalControlButton(
-                                    icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    onClick = { viewModel.togglePlayPause() },
+                                    icon = when {
+                                        isFailure -> Icons.Default.Refresh
+                                        isPlaying -> Icons.Default.Pause
+                                        else -> Icons.Default.PlayArrow
+                                    },
+                                    contentDescription = when {
+                                        isFailure -> "Retry Station"
+                                        isPlaying -> "Pause"
+                                        else -> "Play"
+                                    },
+                                    onClick = {
+                                        if (isFailure) viewModel.retryCurrentStation()
+                                        else viewModel.togglePlayPause()
+                                    },
+                                    modifier = Modifier.testTag("player_play_pause_button"),
                                     size = 72.dp,
                                     iconSize = 38.dp,
                                     isPrimary = true,
-                                    isLoading = isLoading
+                                    isLoading = isLoading || playbackState.isLoadingOrRecovering
                                 )
 
                                 Spacer(modifier = Modifier.width(24.dp))
@@ -4675,6 +4572,7 @@ fun PlayerScreen(
                                     icon = Icons.Default.SkipNext,
                                     contentDescription = "Next Station",
                                     onClick = { viewModel.nextStation() },
+                                    modifier = Modifier.testTag("player_next_button"),
                                     size = 50.dp,
                                     iconSize = 26.dp,
                                     isPrimary = false
@@ -4682,48 +4580,49 @@ fun PlayerScreen(
                             }
 
                             AnimatedVisibility(
-                                visible = playbackError != null,
+                                visible = playbackError != null || playbackState.isRecoverableFailure,
                                 enter = fadeIn() + expandVertically(),
                                 exit = fadeOut() + shrinkVertically()
                             ) {
-                                playbackError?.let { errorText ->
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 16.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(Color(0x33FF1744))
-                                            .border(1.dp, Color(0xFFFF1744).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                                val errorText = playbackError ?: playbackState.displayLabel
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 16.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0x33FF1744))
+                                        .border(1.dp, Color(0xFFFF5252).copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically
+                                        Icon(
+                                            imageVector = Icons.Default.Warning,
+                                            contentDescription = "Stream Alert",
+                                            tint = Color(0xFFFF5252),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = errorText,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            lineHeight = 16.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        TextButton(
+                                            onClick = { viewModel.retryCurrentStation() },
+                                            modifier = Modifier.testTag("player_error_retry_button"),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Warning,
-                                                contentDescription = "Stream Alert",
-                                                tint = Color(0xFFFF5252),
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = errorText,
-                                                color = Color.White,
-                                                fontSize = 12.sp,
-                                                lineHeight = 16.sp,
-                                                modifier = Modifier.weight(1f)
+                                                text = "RETRY",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = CyberTheme.WaveOrange
                                             )
-                                            IconButton(
-                                                onClick = { viewModel.clearPlaybackError() },
-                                                modifier = Modifier.size(24.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Close,
-                                                    contentDescription = "Dismiss",
-                                                    tint = Color.White.copy(alpha = 0.7f),
-                                                    modifier = Modifier.size(14.dp)
-                                                )
-                                            }
                                         }
                                     }
                                 }
@@ -4734,7 +4633,7 @@ fun PlayerScreen(
                     }
 
                     // ============================================================
-                    // 9. AI RECOMMENDATION CAROUSEL
+                    // 9. RECOMMENDED FOR YOU CAROUSEL (Honest history-based)
                     // ============================================================
                     item {
                         Column(modifier = Modifier.fillMaxWidth()) {
@@ -4745,7 +4644,7 @@ fun PlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "✨ AI RECOMMENDED FOR YOU",
+                                    text = "RECOMMENDED FOR YOU",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = CyberTheme.TextMuted,
@@ -4755,11 +4654,13 @@ fun PlayerScreen(
 
                             Spacer(modifier = Modifier.height(10.dp))
 
+                            val recs = recommendedStations.filter { it.id != station.id }
+                                .ifEmpty { allStations.filter { it.id != station.id }.take(15) }
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(allStations.filter { it.id != station.id }.take(20)) { rec ->
+                                items(recs, key = { it.id }) { rec ->
                                     Box(
                                         modifier = Modifier
                                             .width(130.dp)
@@ -4770,13 +4671,12 @@ fun PlayerScreen(
                                             .padding(10.dp)
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            AsyncImage(
-                                                model = rec.image,
-                                                contentDescription = rec.name,
-                                                modifier = Modifier
-                                                    .size(70.dp)
-                                                    .clip(RoundedCornerShape(10.dp)),
-                                                contentScale = ContentScale.Crop
+                                            StationLogoImage(
+                                                station = rec,
+                                                thumbnailSizeDp = 70.dp,
+                                                shape = RoundedCornerShape(10.dp),
+                                                viewModel = viewModel,
+                                                modifier = Modifier.size(70.dp)
                                             )
                                             Spacer(modifier = Modifier.height(8.dp))
                                             Text(
@@ -4811,448 +4711,6 @@ fun PlayerScreen(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-// ============================================================
-//  NEARBY AUDIO DEVICE & OUTPUT SELECTOR SHEET
-// ============================================================
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun NearbyAudioDeviceSheet(
-    viewModel: MainViewModel,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
-    val activeDevice by viewModel.activeAudioDevice.collectAsState()
-    val audioDevices by viewModel.audioDevices.collectAsState()
-    val isScanning by viewModel.isScanningNearby.collectAsState()
-
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = Color(0xFF10121D),
-        contentColor = Color.White,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 10.dp)
-                    .width(48.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color.White.copy(alpha = 0.3f))
-            )
-        }
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp)
-        ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "AUDIO OUTPUT & DEVICES",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 1.sp,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "Manage Bluetooth, Phone Speaker, or Cast output",
-                        fontSize = 11.sp,
-                        color = CyberTheme.TextMuted
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { viewModel.scanNearbyDevices(context) },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x15FFFFFF))
-                    ) {
-                        if (isScanning) {
-                            CircularProgressIndicator(color = accentColor, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Scan Devices",
-                                tint = accentColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Currently Active Output Card
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(accentColor.copy(alpha = 0.12f))
-                    .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                    .padding(16.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(accentColor),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = when (activeDevice.iconType) {
-                                "bluetooth" -> Icons.Default.Bluetooth
-                                "headphones" -> Icons.Default.Headphones
-                                "cast" -> Icons.Default.Cast
-                                "usb" -> Icons.Default.Router
-                                else -> Icons.Default.VolumeUp
-                            },
-                            contentDescription = activeDevice.typeName,
-                            tint = Color.White,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "ACTIVE OUTPUT",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Black,
-                                color = accentColor,
-                                letterSpacing = 1.sp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF00FF88))
-                            )
-                        }
-                        Text(
-                            text = activeDevice.name,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "${activeDevice.typeName} • ${activeDevice.distance}",
-                                fontSize = 11.sp,
-                                color = CyberTheme.TextMuted
-                            )
-                            if (activeDevice.batteryPercent != null) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "🔋 ${activeDevice.batteryPercent}%",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF00FF88)
-                                )
-                            }
-                        }
-                    }
-
-                    if (activeDevice.id != "phone_speaker") {
-                        TextButton(
-                            onClick = {
-                                val speakerDev = audioDevices.find { it.id == "phone_speaker" }
-                                    ?: AudioOutputDevice("phone_speaker", "Phone Loudspeaker", "Built-In Speaker", "speaker", "builtin", "Connected", true, true)
-                                viewModel.selectAudioDevice(context, speakerDev)
-                            },
-                            colors = ButtonDefaults.textButtonColors(contentColor = accentColor)
-                        ) {
-                            Text("Phone Speaker", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Categorized Device List
-            val builtInDevices = audioDevices.filter { it.category == "builtin" }
-            val bluetoothDevices = audioDevices.filter { it.category == "bluetooth" }
-            val castDevices = audioDevices.filter { it.category == "cast" }
-
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 320.dp)
-            ) {
-                // Section 1: Built-in & Wired Outputs
-                item {
-                    Text(
-                        text = "BUILT-IN & WIRED OUTPUTS",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Black,
-                        color = CyberTheme.TextMuted,
-                        letterSpacing = 1.sp
-                    )
-                }
-
-                items(builtInDevices) { device ->
-                    AudioDeviceRowItem(
-                        device = device,
-                        activeDevice = activeDevice,
-                        accentColor = accentColor,
-                        onSelect = { viewModel.selectAudioDevice(context, device) },
-                        onPair = { viewModel.pairBluetoothDevice(context) }
-                    )
-                }
-
-                // Section 2: Bluetooth Devices
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "BLUETOOTH AUDIO DEVICES",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Black,
-                            color = CyberTheme.TextMuted,
-                            letterSpacing = 1.sp
-                        )
-                        TextButton(
-                            onClick = { viewModel.pairBluetoothDevice(context) },
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(imageVector = Icons.Default.Add, contentDescription = "Pair", tint = accentColor, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(2.dp))
-                                Text("Pair New Device", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accentColor)
-                            }
-                        }
-                    }
-                }
-
-                if (bluetoothDevices.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0x0AFFFFFF))
-                                .padding(12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("No Bluetooth devices paired. Tap Pair New Device above.", fontSize = 11.sp, color = CyberTheme.TextMuted)
-                        }
-                    }
-                } else {
-                    items(bluetoothDevices) { device ->
-                        AudioDeviceRowItem(
-                            device = device,
-                            activeDevice = activeDevice,
-                            accentColor = accentColor,
-                            onSelect = { viewModel.selectAudioDevice(context, device) },
-                            onPair = { viewModel.pairBluetoothDevice(context) }
-                        )
-                    }
-                }
-
-                // Section 3: Chromecast & Wireless Cast
-                item {
-                    Text(
-                        text = "CHROMECAST & WIRELESS CAST",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Black,
-                        color = CyberTheme.TextMuted,
-                        letterSpacing = 1.sp
-                    )
-                }
-
-                if (castDevices.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0x0AFFFFFF))
-                                .padding(12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("Searching for Cast receivers...", fontSize = 11.sp, color = CyberTheme.TextMuted)
-                        }
-                    }
-                } else {
-                    items(castDevices) { device ->
-                        AudioDeviceRowItem(
-                            device = device,
-                            activeDevice = activeDevice,
-                            accentColor = accentColor,
-                            onSelect = { viewModel.selectAudioDevice(context, device) },
-                            onPair = { viewModel.pairBluetoothDevice(context) }
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // System Native Output Panel Launcher Button
-            Button(
-                onClick = { viewModel.openSystemMediaOutput(context) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0x1FFFFFFF),
-                    contentColor = Color.White
-                )
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Devices,
-                    contentDescription = "System Output",
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Open Native System Media Output Switcher",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun AudioDeviceRowItem(
-    device: AudioOutputDevice,
-    activeDevice: AudioOutputDevice,
-    accentColor: Color,
-    onSelect: () -> Unit,
-    onPair: () -> Unit
-) {
-    val isSelected = device.id == activeDevice.id
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (isSelected) Color(0x22FFFFFF) else Color(0x0AFFFFFF))
-            .border(
-                width = if (isSelected) 1.dp else 0.5.dp,
-                color = if (isSelected) accentColor else Color(0x1AFFFFFF),
-                shape = RoundedCornerShape(12.dp)
-            )
-            .clickable { onSelect() }
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(if (isSelected) accentColor else Color(0x15FFFFFF)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = when (device.iconType) {
-                    "bluetooth" -> Icons.Default.Bluetooth
-                    "headphones" -> Icons.Default.Headphones
-                    "cast" -> Icons.Default.Cast
-                    "usb" -> Icons.Default.Router
-                    else -> Icons.Default.PhoneAndroid
-                },
-                contentDescription = device.typeName,
-                tint = if (isSelected) Color.White else CyberTheme.TextMuted,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.width(12.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = device.name,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (isSelected) Color.White else Color(0xDDFFFFFF)
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "${device.typeName} • ${device.distance}",
-                    fontSize = 10.sp,
-                    color = CyberTheme.TextMuted
-                )
-                if (device.batteryPercent != null) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "${device.batteryPercent}% 🔋",
-                        fontSize = 10.sp,
-                        color = Color(0xFF00FF88),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-
-        if (isSelected) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(accentColor.copy(alpha = 0.2f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = accentColor,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Connected", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = accentColor)
-            }
-        } else if (device.status == "Connecting...") {
-            CircularProgressIndicator(
-                color = accentColor,
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp
-            )
-        } else if (device.status == "Paired") {
-            TextButton(
-                onClick = onSelect,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-            ) {
-                Text("Connect", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accentColor)
-            }
-        } else {
-            TextButton(
-                onClick = onPair,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-            ) {
-                Text("Pair", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accentColor)
             }
         }
     }
@@ -5348,8 +4806,7 @@ fun TelemetryItem(label: String, value: String, color: Color) {
 fun PlayerOptionsBottomSheet(
     station: Station,
     viewModel: MainViewModel,
-    onDismiss: () -> Unit,
-    onOpenAudioOutput: () -> Unit
+    onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
@@ -5372,13 +4829,12 @@ fun PlayerOptionsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                AsyncImage(
-                    model = station.image,
-                    contentDescription = station.name,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    contentScale = ContentScale.Crop
+                StationLogoImage(
+                    station = station,
+                    thumbnailSizeDp = 48.dp,
+                    shape = RoundedCornerShape(8.dp),
+                    viewModel = viewModel,
+                    modifier = Modifier.size(48.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {

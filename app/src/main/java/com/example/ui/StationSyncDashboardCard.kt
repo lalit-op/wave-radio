@@ -61,9 +61,30 @@ fun StationSyncDashboardCard(
         if (diagnostics.lastAirSyncAt <= 0L) {
             "Not yet synced"
         } else {
-            val fmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+            val fmt = SimpleDateFormat("dd MMM, hh:mm:ss a", Locale.getDefault())
             fmt.format(Date(diagnostics.lastAirSyncAt))
         }
+    }
+
+    val formattedFailureTime = remember(diagnostics.lastPlaybackFailureAt) {
+        if (diagnostics.lastPlaybackFailureAt <= 0L) {
+            ""
+        } else {
+            val fmt = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
+            fmt.format(Date(diagnostics.lastPlaybackFailureAt))
+        }
+    }
+
+    val httpBadgeText = when {
+        diagnostics.lastAirHttpCode in 200..299 -> "HTTP ${diagnostics.lastAirHttpCode}"
+        diagnostics.lastAirHttpCode > 0 -> "HTTP ${diagnostics.lastAirHttpCode}"
+        diagnostics.lastAirSyncAt > 0L -> "Cached"
+        else -> null
+    }
+    val httpBadgeColor = when {
+        diagnostics.lastAirHttpCode in 200..299 -> Color(0xFF00E676)
+        diagnostics.lastAirHttpCode > 0 -> Color(0xFFFF5252)
+        else -> Color(0xFFFFB74D)
     }
 
     Column(
@@ -129,31 +150,147 @@ fun StationSyncDashboardCard(
                 }
             }
 
-            if (diagnostics.airUpstreamCount > 0) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF00E676).copy(alpha = 0.15f))
-                        .border(1.dp, Color(0xFF00E676).copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = "${diagnostics.airUpstreamCount} Live AIR",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color(0xFF00E676)
-                    )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (diagnostics.airUpstreamCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF00E676).copy(alpha = 0.15f))
+                            .border(1.dp, Color(0xFF00E676).copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "${diagnostics.airUpstreamCount} Live AIR",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF00E676)
+                        )
+                    }
+                }
+                if (httpBadgeText != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(httpBadgeColor.copy(alpha = 0.14f))
+                            .border(1.dp, httpBadgeColor.copy(alpha = 0.42f), RoundedCornerShape(7.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                            .testTag("air_http_status_badge")
+                    ) {
+                        Text(
+                            text = httpBadgeText,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = httpBadgeColor
+                        )
+                    }
                 }
             }
         }
 
-        if (!diagnostics.lastAirSyncError.isNullOrBlank()) {
+        // Live Akashvani Fetch & Playback Diagnostics Panel
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x0DFFFFFF))
+                .border(1.dp, Color(0x1CFFFFFF), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag("air_live_diagnostics_panel"),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Text(
-                text = "Sync note: ${diagnostics.lastAirSyncError} (cached stations active)",
-                fontSize = 11.sp,
-                color = Color(0xFFFFB74D),
-                lineHeight = 15.sp
+                text = "AKASHVANI STREAM DIAGNOSTICS",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.8.sp,
+                color = Color(0xFF00E5FF)
             )
+
+            // Latest Fetched AIR URL
+            if (diagnostics.lastFetchedAirUrl.isNotBlank()) {
+                val epgTag = if (diagnostics.lastFetchedAirEpgId.isNotBlank()) {
+                    " (EPG #${diagnostics.lastFetchedAirEpgId})"
+                } else {
+                    ""
+                }
+                Text(
+                    text = "Latest fetched AIR: ${diagnostics.lastFetchedAirStationName}$epgTag",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = diagnostics.lastFetchedAirUrl,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF7DD3FC),
+                    lineHeight = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("air_latest_fetched_url")
+                )
+            } else {
+                Text(
+                    text = "Latest fetched AIR URL: Play any AIR station or tap Refresh AIR",
+                    fontSize = 11.sp,
+                    color = CyberTheme.TextMuted
+                )
+            }
+
+            // HTTP Sync Error (if any)
+            if (!diagnostics.lastAirSyncError.isNullOrBlank()) {
+                HorizontalDivider(color = Color(0x16FFFFFF), modifier = Modifier.padding(vertical = 2.dp))
+                Text(
+                    text = "Sync HTTP Error: ${diagnostics.lastAirSyncError}",
+                    fontSize = 11.sp,
+                    color = Color(0xFFFFB74D),
+                    lineHeight = 15.sp,
+                    modifier = Modifier.testTag("air_sync_http_error")
+                )
+            }
+
+            // Last Playback Failure Reason (if any)
+            HorizontalDivider(color = Color(0x16FFFFFF), modifier = Modifier.padding(vertical = 2.dp))
+            if (diagnostics.lastPlaybackFailureReason.isNotBlank()) {
+                val timeSuffix = if (formattedFailureTime.isNotBlank()) " • $formattedFailureTime" else ""
+                Text(
+                    text = "Last Playback Failure (${diagnostics.lastPlaybackFailureStation}$timeSuffix)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFF8A65),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = diagnostics.lastPlaybackFailureReason,
+                    fontSize = 11.sp,
+                    color = Color(0xFFFFCDD2),
+                    lineHeight = 15.sp,
+                    modifier = Modifier.testTag("air_playback_failure_reason")
+                )
+                if (diagnostics.lastPlaybackFailureUrl.isNotBlank()) {
+                    Text(
+                        text = diagnostics.lastPlaybackFailureUrl,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFB0BEC5),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Text(
+                    text = "Playback health: No stream playback failures recorded",
+                    fontSize = 11.sp,
+                    color = Color(0xFF80CBC4)
+                )
+            }
         }
 
         // Primary 3-column summary pills (Total, Verified, Dynamic AIR)
@@ -311,7 +448,7 @@ fun StationSyncDashboardCard(
                 modifier = Modifier.size(13.dp)
             )
             Text(
-                text = "Auto-syncs Akashvani every 15 min • Bounded stream checks",
+                text = "Pre-play 60s AIR cache • Auto-syncs every 15m • Force-refresh on failure",
                 fontSize = 10.5.sp,
                 color = CyberTheme.TextMuted,
                 maxLines = 1,

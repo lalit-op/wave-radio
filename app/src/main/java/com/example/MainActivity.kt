@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -47,20 +48,18 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.example.data.StationRepository
-import com.example.data.WaveCastDatabase
 import com.example.playback.PlaybackMode
+import com.example.playback.PlaybackService
 import com.example.ui.*
+import com.example.ui.mobile.MobileLayoutBreakpoints
+import com.example.ui.mobile.MobileWaveRadioShell
 import com.example.ui.theme.CyberTheme
 import com.example.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private var mainViewModel: MainViewModel? = null
-
-    override fun onResume() {
-        super.onResume()
-        mainViewModel?.syncPlaybackState()
-    }
+    private val pendingOpenRoute = MutableStateFlow<String?>(null)
 
     override fun onStart() {
         super.onStart()
@@ -68,42 +67,119 @@ class MainActivity : ComponentActivity() {
         mainViewModel?.onAppForegrounded()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractOpenScreen(intent)?.let { route ->
+            pendingOpenRoute.value = route
+        }
+    }
+
+    private fun extractOpenScreen(intent: Intent?): String? {
+        val target = intent?.getStringExtra(PlaybackService.EXTRA_OPEN_SCREEN)
+        return when (target) {
+            "player" -> "player"
+            "stations" -> "stations"
+            "favorites" -> "favorites"
+            "settings" -> "settings"
+            else -> null
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Exit mandatory Android 12+ system splash immediately on frame 0 with zero exit animation delay
+        // so the app flows seamlessly into the user's selected startup animation (or directly into Home).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            splashScreen.setOnExitAnimationListener { splashScreenView ->
+                splashScreenView.remove()
+            }
+        }
         enableEdgeToEdge()
 
-        // Core singletons init
-        val database = WaveCastDatabase.getDatabase(applicationContext)
-        val repository = StationRepository(applicationContext, database.stationDao())
+        val shouldShowInitialSplash = AppSessionManager.shouldShowSplash(savedInstanceState)
+        StartupPerformanceTracker.markActivityCreate(isWarmStart = !shouldShowInitialSplash)
+
+        extractOpenScreen(intent)?.let { route ->
+            pendingOpenRoute.value = route
+        }
+
+        // Reuse process-wide singleton repository (already warming off-main-thread since WaveRadioApp.onCreate)
+        val repository = (application as WaveRadioApp).stationRepository
         val viewModel = ViewModelProvider(
             this,
             MainViewModelFactory(applicationContext, repository)
         )[MainViewModel::class.java]
         this.mainViewModel = viewModel
 
-        val shouldShowInitialSplash = AppSessionManager.shouldShowSplash(savedInstanceState)
-
         setContent {
             val fontScale by viewModel.fontSizeScale.collectAsState()
             val currentDensity = androidx.compose.ui.platform.LocalDensity.current
             val customDensity = androidx.compose.ui.unit.Density(
                 density = currentDensity.density,
-                fontScale = fontScale
+                fontScale = (currentDensity.fontScale * fontScale).coerceIn(0.85f, 1.85f)
             )
 
             CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides customDensity) {
                 MyApplicationTheme(darkTheme = true, dynamicColor = false) {
                     val hasSeenSplash by viewModel.hasSeenSplash.collectAsState()
+                    val startupMode by viewModel.startupAnimationMode.collectAsState()
+                    val isEssentialStartupReady by viewModel.isEssentialStartupReady.collectAsState()
+                    val playbackPrefs by viewModel.playbackPreferences.collectAsState()
+                    val accentId by viewModel.accentColorId.collectAsState()
+                    val qualityTier = rememberAnimationQualityTier(userReduceMotion = playbackPrefs.reduceAnimations)
                     var splashDismissedInSession by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-                    val showSplash = shouldShowInitialSplash && !hasSeenSplash && !splashDismissedInSession
+                    val pendingRoute by pendingOpenRoute.collectAsState()
+
+                    // Instantiate ONLY when cold-start + user selected Classic or Wave Motion + no deep link
+                    val showSplash = StartupAnimationPolicy.shouldDisplayStartupOverlay(
+                        mode = startupMode,
+                        isColdProcessLaunch = shouldShowInitialSplash,
+                        hasSeenSplashInSession = hasSeenSplash || splashDismissedInSession,
+                        hasPendingDeepLink = pendingRoute != null
+                    )
+
+                    // Mark splash seen immediately when mode is NONE so warm restarts never re-check
+                    LaunchedEffect(startupMode, shouldShowInitialSplash) {
+                        if (startupMode == StartupAnimationMode.NONE && shouldShowInitialSplash && !hasSeenSplash) {
+                            splashDismissedInSession = true
+                            viewModel.markSplashSeen()
+                        }
+                    }
+
+                    // Once Home is visible & essential local data is ready, record real startup completion
+                    // and trigger deferred Priority 2 background services (Firestore sync, Media3, stale AIR refresh).
+                    LaunchedEffect(showSplash, isEssentialStartupReady) {
+                        if (!showSplash && isEssentialStartupReady) {
+                            StartupPerformanceTracker.markHomeInteractive(startupMode.id)
+                            viewModel.onHomeInteractive()
+                        }
+                    }
 
                     Box(modifier = Modifier.fillMaxSize()) {
-                        MainAppScreen(viewModel)
+                        MainAppScreen(
+                            viewModel = viewModel,
+                            pendingRoute = pendingRoute,
+                            isStartupOverlayVisible = showSplash,
+                            isEssentialStartupReady = isEssentialStartupReady,
+                            onPendingRouteConsumed = { pendingOpenRoute.value = null }
+                        )
                         if (showSplash) {
-                            SplashScreen(onNavigateToMain = {
-                                splashDismissedInSession = true
-                                viewModel.markSplashSeen()
-                            })
+                            WaveRadioStartupOverlay(
+                                mode = startupMode,
+                                accentColor = com.example.ui.mobile.MobileWavePalettes.mobileAccentSwatches
+                                    .firstOrNull { (id, _, _) ->
+                                        val norm = accentId.trim().lowercase()
+                                        id == norm || (id == "lavender" && norm == "purple") || (id == "coral" && norm == "orange")
+                                    }?.third ?: CyberTheme.getAccentColor(accentId),
+                                isEssentialDataReady = isEssentialStartupReady,
+                                qualityTier = qualityTier,
+                                isPreview = false,
+                                onComplete = {
+                                    splashDismissedInSession = true
+                                    viewModel.markSplashSeen()
+                                }
+                            )
                         }
                     }
                 }
@@ -113,20 +189,98 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun MainAppScreen(viewModel: MainViewModel) {
+fun MainAppScreen(
+    viewModel: MainViewModel,
+    pendingRoute: String? = null,
+    isStartupOverlayVisible: Boolean = false,
+    isEssentialStartupReady: Boolean = true,
+    onPendingRouteConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val launcher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
         ) { _ -> }
 
-        LaunchedEffect(Unit) {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        // Defer runtime notification permission request until Home is visible & interactive
+        LaunchedEffect(isStartupOverlayVisible, isEssentialStartupReady) {
+            if (!isStartupOverlayVisible && isEssentialStartupReady &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
                 launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
 
+    var showWebsiteChooser by remember { mutableStateOf(false) }
+    val websiteOpenMode by viewModel.websiteOpenMode.collectAsState()
+    val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
+
+    val handleOpenWebsite: () -> Unit = {
+        when (websiteOpenMode) {
+            WebsiteOpenMode.CHROME -> {
+                WebsiteLauncher.openInChrome(context)
+            }
+            WebsiteOpenMode.OTHER_BROWSER -> {
+                WebsiteLauncher.openInChooser(context)
+            }
+            WebsiteOpenMode.ASK_EVERY_TIME -> {
+                showWebsiteChooser = true
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isMobileViewport = MobileLayoutBreakpoints.isMobileWidth(maxWidth.value.toInt())
+        if (isMobileViewport) {
+            MobileWaveRadioShell(
+                viewModel = viewModel,
+                pendingRoute = pendingRoute,
+                isStartupOverlayVisible = isStartupOverlayVisible,
+                onPendingRouteConsumed = onPendingRouteConsumed,
+                onOpenWebsite = handleOpenWebsite
+            )
+            if (showWebsiteChooser) {
+                OpenWebsiteChooserDialog(
+                    onDismiss = { showWebsiteChooser = false },
+                    onChooseChrome = {
+                        showWebsiteChooser = false
+                        WebsiteLauncher.openInChrome(context)
+                    },
+                    onChooseOther = {
+                        showWebsiteChooser = false
+                        WebsiteLauncher.openInChooser(context)
+                    },
+                    accentColor = accentColor
+                )
+            }
+            return@BoxWithConstraints
+        }
+
+        // Desktop / Tablet interface (768dp and above) — preserved completely untouched
+        DesktopPreservedAppScreen(
+            viewModel = viewModel,
+            pendingRoute = pendingRoute,
+            onPendingRouteConsumed = onPendingRouteConsumed,
+            handleOpenWebsite = handleOpenWebsite,
+            showWebsiteChooser = showWebsiteChooser,
+            onDismissWebsiteChooser = { showWebsiteChooser = false },
+            accentColor = accentColor
+        )
+    }
+}
+
+@Composable
+private fun DesktopPreservedAppScreen(
+    viewModel: MainViewModel,
+    pendingRoute: String? = null,
+    onPendingRouteConsumed: () -> Unit = {},
+    handleOpenWebsite: () -> Unit,
+    showWebsiteChooser: Boolean,
+    onDismissWebsiteChooser: () -> Unit,
+    accentColor: Color
+) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: "home"
@@ -143,6 +297,19 @@ fun MainAppScreen(viewModel: MainViewModel) {
         }
     }
 
+    // Open full Wave Player (or target route) reliably when user taps Android Media Notification
+    LaunchedEffect(pendingRoute) {
+        val target = pendingRoute ?: return@LaunchedEffect
+        if (target == "settings") {
+            if (currentRoute != "settings") {
+                navController.navigate("settings") { launchSingleTop = true }
+            }
+        } else {
+            navigateToTab(target)
+        }
+        onPendingRouteConsumed()
+    }
+
     // Handle system back button and gesture navigation across all Android smartphones
     BackHandler(enabled = currentRoute != "home") {
         if (currentRoute == "settings") {
@@ -152,10 +319,11 @@ fun MainAppScreen(viewModel: MainViewModel) {
         }
     }
 
-    val accentColor = CyberTheme.getAccentColor(viewModel.accentColorId.collectAsState().value)
     val glassStyle by viewModel.glassStyle.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val playbackState by viewModel.playbackState.collectAsState()
+    val playbackPreferences by viewModel.playbackPreferences.collectAsState()
     val currentStation by viewModel.currentStation.collectAsState()
     val userAvatarSeed by viewModel.userAvatarSeed.collectAsState()
     val playbackMode by viewModel.playbackMode.collectAsState()
@@ -165,38 +333,26 @@ fun MainAppScreen(viewModel: MainViewModel) {
     val isAnyPlaying = if (playbackMode == PlaybackMode.WEB) webMetadata.isPlaying else isPlaying
 
     var viewStyle by remember { mutableStateOf("list") } // "list" or "grid" for stations screen
-    var showWebsiteChooser by remember { mutableStateOf(false) }
-    val websiteOpenMode by viewModel.websiteOpenMode.collectAsState()
-
-    val handleOpenWebsite: () -> Unit = {
-        when (websiteOpenMode) {
-            WebsiteOpenMode.CHROME -> {
-                WebsiteLauncher.openInChrome(context)
-            }
-            WebsiteOpenMode.OTHER_BROWSER -> {
-                WebsiteLauncher.openInChooser(context)
-            }
-            WebsiteOpenMode.ASK_EVERY_TIME -> {
-                showWebsiteChooser = true
-            }
-        }
-    }
 
     Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = CyberTheme.AppBackground,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                val infiniteTransition = rememberInfiniteTransition(label = "player_gradient")
-                val gradientOffset by infiniteTransition.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1000f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 3000, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart
-                    ),
-                    label = "gradient_offset"
-                )
+                val gradientOffset = if (playbackPreferences.reduceAnimations) {
+                    0f
+                } else {
+                    val infiniteTransition = rememberInfiniteTransition(label = "player_gradient")
+                    infiniteTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1000f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 3000, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart
+                        ),
+                        label = "gradient_offset"
+                    ).value
+                }
 
                 val movingGradient = Brush.linearGradient(
                     colors = listOf(
@@ -388,11 +544,13 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // Floating In-App Glassmorphism Media Player Card
-            // Shown across browsing views (stations, favorites, profile) when a channel is selected
-            // Hidden on "home" (where the integrated Now Playing panel is displayed) and "player"
+            // Persistent Floating Mini-Player Card across all browsing views (Home, Stations, Favorites, Profile)
+            // Hidden only on Full Player and Settings screens; never disappears on stream failures.
             val isWebModeActive = playbackMode == PlaybackMode.WEB && (isWebActive || webMetadata.isPlaying)
-            if (currentRoute != "player" && currentRoute != "home" && (currentStation != null || isWebModeActive)) {
+            val showMiniPlayer = currentRoute != "player" &&
+                currentRoute != "settings" &&
+                (currentStation != null || isWebModeActive)
+            if (showMiniPlayer) {
                 val bottomOffset = innerPadding.calculateBottomPadding()
                 val isCurrentActivePlaying = if (isWebModeActive) webMetadata.isPlaying else isPlaying
 
@@ -407,10 +565,13 @@ fun MainAppScreen(viewModel: MainViewModel) {
                         station = currentStation,
                         isPlaying = isCurrentActivePlaying,
                         isLoading = isLoading,
+                        playbackState = playbackState,
                         onPlayPause = { viewModel.togglePlayPause() },
+                        onRetry = { viewModel.retryCurrentStation() },
                         onPrev = { viewModel.prevStation() },
                         onNext = { viewModel.nextStation() },
                         onClickCard = { navigateToTab("player") },
+                        reduceAnimations = playbackPreferences.reduceAnimations,
                         webMetadataTitle = webMetadata.title,
                         webMetadataArtist = webMetadata.artist,
                         webMetadataArtwork = webMetadata.artworkUrl,
@@ -419,16 +580,16 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 }
             }
 
-        // Wave Radio Website Chooser Dialog
+            // Wave Radio Website Chooser Dialog
             if (showWebsiteChooser) {
                 OpenWebsiteChooserDialog(
-                    onDismiss = { showWebsiteChooser = false },
+                    onDismiss = onDismissWebsiteChooser,
                     onChooseChrome = {
-                        showWebsiteChooser = false
+                        onDismissWebsiteChooser()
                         WebsiteLauncher.openInChrome(context)
                     },
                     onChooseOther = {
-                        showWebsiteChooser = false
+                        onDismissWebsiteChooser()
                         WebsiteLauncher.openInChooser(context)
                     },
                     accentColor = accentColor

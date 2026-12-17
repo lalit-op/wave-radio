@@ -10,6 +10,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
@@ -19,7 +20,9 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import com.example.data.StreamStatus
 import com.example.playback.StreamVerifier
 import kotlinx.coroutines.CancellationException
@@ -134,20 +137,30 @@ class SilentAudioVerifier(
 
             handler.post {
                 try {
+                    val isHls = playableUrl.lowercase().contains(".m3u8")
                     val httpFactory = DefaultHttpDataSource.Factory()
-                        .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) WaveRadio/2.0 HealthScanner")
-                        .setConnectTimeoutMs(12_000)
-                        .setReadTimeoutMs(12_000)
+                        .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) WaveRadio/2.0 Chrome/124.0.0.0 Mobile Safari/537.36")
+                        .setConnectTimeoutMs(15_000)
+                        .setReadTimeoutMs(18_000)
                         .setAllowCrossProtocolRedirects(true)
                         .setDefaultRequestProperties(
-                            mapOf(
-                                "Icy-MetaData" to "1",
-                                "Accept" to "*/*"
-                            )
+                            if (isHls) {
+                                mapOf("Accept" to "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
+                            } else {
+                                mapOf("Icy-MetaData" to "1", "Accept" to "*/*")
+                            }
                         )
 
-                    val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
-                        .setDataSourceFactory(httpFactory)
+                    val loadErrorPolicy = DefaultLoadErrorHandlingPolicy(3)
+                    val mediaSourceFactory = if (isHls) {
+                        HlsMediaSource.Factory(httpFactory)
+                            .setAllowChunklessPreparation(true)
+                            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                    } else {
+                        DefaultMediaSourceFactory(appContext)
+                            .setDataSourceFactory(httpFactory)
+                            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                    }
 
                     val exoPlayer = ExoPlayer.Builder(appContext)
                         .setLooper(handlerThread.looper)
@@ -231,7 +244,11 @@ class SilentAudioVerifier(
                     })
 
                     playerRef.set(exoPlayer)
-                    exoPlayer.setMediaItem(MediaItem.fromUri(playableUrl))
+                    val itemBuilder = MediaItem.Builder().setUri(playableUrl)
+                    if (isHls) {
+                        itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                    }
+                    exoPlayer.setMediaItem(itemBuilder.build())
                     exoPlayer.prepare()
                     exoPlayer.playWhenReady = true
                 } catch (t: Throwable) {

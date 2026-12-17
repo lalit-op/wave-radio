@@ -22,8 +22,12 @@ function validUserPayload(uid, overrides = {}) {
     uid,
     displayName: "Wave Listener",
     tagline: "Neon Vibes",
-    avatarSeed: "cyber_1",
+    avatarSeed: "aurora",
     email: "alice@example.com",
+    photoURL: "https://lh3.googleusercontent.com/a/example-photo",
+    avatarType: "google",
+    selectedAvatarId: "aurora",
+    startupAnimation: "wave_motion",
     favorites: [1, 2, 5],
     streakDays: 18,
     longestStreakDays: 42,
@@ -70,7 +74,7 @@ test("Unauthenticated user: cannot read, list, or write user documents", async (
   );
 });
 
-test("Authenticated owner: valid Kotlin create & partial update payloads succeed", async () => {
+test("Authenticated owner: valid Kotlin create, full update, and partial avatar update succeed", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 10000);
 
@@ -83,13 +87,36 @@ test("Authenticated owner: valid Kotlin create & partial update payloads succeed
 
   await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
 
-  // Partial update mirroring FirestoreSyncService.saveUserData update branch
+  // Partial update mirroring FirestoreSyncService.updateAvatarPreference
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      photoURL: "https://lh3.googleusercontent.com/a/example-photo",
+      avatarType: "preset",
+      selectedAvatarId: "wave",
+      lastSyncedAt: Date.now() - 1000,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Partial update mirroring FirestoreSyncService.updateStartupAnimationPreference
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      startupAnimation: "classic",
+      lastSyncedAt: Date.now() - 1000,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Full update mirroring FirestoreSyncService.saveUserData update branch
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       displayName: "Neon DJ",
       tagline: "Synthwave All Night",
-      avatarSeed: "cyber_2",
+      avatarSeed: "eclipse",
       email: "alice@example.com",
+      photoURL: "https://lh3.googleusercontent.com/a/example-photo",
+      avatarType: "preset",
+      selectedAvatarId: "eclipse",
       favorites: [1, 2, 5, 9],
       streakDays: 19,
       longestStreakDays: 42,
@@ -102,7 +129,40 @@ test("Authenticated owner: valid Kotlin create & partial update payloads succeed
   );
 });
 
-test("Authenticated owner: rejects immutable field changes, shadow fields, future timestamps, and invalid bounds", async () => {
+test("Authenticated owner: legacy document without avatar fields can add avatar fields", async () => {
+  const now = new Date(Date.now() - 10000);
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Legacy User",
+      tagline: "Old Vibes",
+      avatarSeed: "NeonBoy",
+      email: "alice@example.com",
+      favorites: [1],
+      streakDays: 1,
+      longestStreakDays: 2,
+      totalListeningSeconds: 100,
+      liveSessionsCount: 1,
+      eqKnobs: [50, 50, 50, 50, 50],
+      lastSyncedAt: Date.now() - 10000,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      photoURL: "https://lh3.googleusercontent.com/a/new-photo",
+      avatarType: "google",
+      selectedAvatarId: "aurora",
+      lastSyncedAt: Date.now() - 500,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Authenticated owner: rejects invalid avatarType, invalid selectedAvatarId, oversized photoURL, immutable fields, shadow fields, and future timestamps", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 10000);
 
@@ -111,6 +171,38 @@ test("Authenticated owner: rejects immutable field changes, shadow fields, futur
       .collection("users")
       .doc(ALICE_UID)
       .set(validUserPayload(ALICE_UID, { createdAt: created, updatedAt: created }))
+  );
+
+  // Invalid avatarType rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      avatarType: "arbitrary_type",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid selectedAvatarId rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      selectedAvatarId: "cartoon_dog",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid startupAnimation rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      startupAnimation: "fireworks_ultra",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Oversized photoURL rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      photoURL: "https://example.com/" + "a".repeat(1100),
+      updatedAt: new Date(Date.now() - 500),
+    })
   );
 
   // Immutable createdAt mutation rejected
@@ -146,7 +238,7 @@ test("Authenticated owner: rejects immutable field changes, shadow fields, futur
   );
 });
 
-test("Authenticated user: cannot read, list, write, or delete another user's document", async () => {
+test("Authenticated user: cannot read, list, write, update avatar, or delete another user's document", async () => {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await context
       .firestore()
@@ -160,7 +252,8 @@ test("Authenticated user: cannot read, list, write, or delete another user's doc
   await assertFails(aliceDb.collection("users").get());
   await assertFails(
     aliceDb.collection("users").doc(BOB_UID).update({
-      displayName: "Hijacked",
+      avatarType: "preset",
+      selectedAvatarId: "eclipse",
       updatedAt: new Date(Date.now() - 500),
     })
   );

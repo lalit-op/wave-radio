@@ -27,6 +27,7 @@ data class AkashvaniSyncResult(
     val entries: List<AkashvaniEntry>,
     val syncedAt: Long,
     val fromNetwork: Boolean,
+    val httpStatusCode: Int = 0,
     val error: String? = null
 )
 
@@ -34,6 +35,9 @@ data class AkashvaniSyncResult(
  * Dedicated Akashvani / All India Radio runtime synchronization service.
  * Fetches the live machine-readable JSON directly from GitHub:
  * https://raw.githubusercontent.com/codito/akashvani/master/stations.json
+ *
+ * Uses a short shared cache (PRE_PLAY_CACHE_TTL_MS = 60s) before playing any AIR station
+ * to avoid excessive requests while keeping URLs fresh, and supports force-refresh on playback failure.
  * Stores the last valid download locally as a fallback and never overwrites valid cache
  * with empty or invalid responses.
  */
@@ -45,33 +49,56 @@ class AkashvaniSyncService(
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val cacheFile = File(appContext.filesDir, CACHE_FILE_NAME)
 
-    fun getLastSyncTimestamp(): Long = prefs.getLong(KEY_LAST_SYNC_MS, 0L)
+    @Volatile
+    private var memoryCacheEntries: List<AkashvaniEntry> = emptyList()
+
+    @Volatile
+    private var memoryCacheSyncedAt: Long = 0L
+
+    fun getLastSyncTimestamp(): Long {
+        val memTs = memoryCacheSyncedAt
+        return if (memTs > 0L) memTs else prefs.getLong(KEY_LAST_SYNC_MS, 0L)
+    }
 
     fun isCacheStale(maxAgeMs: Long = REFRESH_INTERVAL_MS): Boolean {
         val last = getLastSyncTimestamp()
-        if (last <= 0L || !cacheFile.exists()) return true
+        val hasData = memoryCacheEntries.isNotEmpty() || cacheFile.exists()
+        if (last <= 0L || !hasData) return true
         return (System.currentTimeMillis() - last) >= maxAgeMs
     }
 
+    fun getLatestCachedEntries(): List<AkashvaniEntry> = memoryCacheEntries
+
     suspend fun loadCachedStations(): List<AkashvaniEntry> = withContext(Dispatchers.IO) {
+        if (memoryCacheEntries.isNotEmpty()) return@withContext memoryCacheEntries
         try {
             if (!cacheFile.exists()) return@withContext emptyList()
             val raw = cacheFile.readText(Charsets.UTF_8)
-            parseAkashvaniJson(raw)
+            val parsed = parseAkashvaniJson(raw)
+            if (parsed.isNotEmpty()) {
+                memoryCacheEntries = parsed
+                memoryCacheSyncedAt = prefs.getLong(KEY_LAST_SYNC_MS, 0L)
+            }
+            parsed
         } catch (e: Exception) {
             Log.w(TAG, "Failed to load cached Akashvani stations: ${e.message}")
             emptyList()
         }
     }
 
-    suspend fun fetchLiveStations(force: Boolean = false): AkashvaniSyncResult = withContext(Dispatchers.IO) {
-        if (!force && !isCacheStale()) {
+    suspend fun fetchLiveStations(
+        force: Boolean = false,
+        maxCacheAgeMs: Long = REFRESH_INTERVAL_MS
+    ): AkashvaniSyncResult = withContext(Dispatchers.IO) {
+        if (!force && !isCacheStale(maxCacheAgeMs)) {
             val cached = loadCachedStations()
             if (cached.isNotEmpty()) {
                 return@withContext AkashvaniSyncResult(
                     entries = cached,
                     syncedAt = getLastSyncTimestamp(),
-                    fromNetwork = false
+                    fromNetwork = false,
+                    httpStatusCode = 200,
+                    error = null
                 )
             }
         }
@@ -85,17 +112,18 @@ class AkashvaniSyncService(
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
+                val code = response.code
                 if (!response.isSuccessful) {
-                    val err = "Akashvani sync HTTP ${response.code}"
+                    val err = "HTTP $code ${response.message.ifBlank { "error" }} fetching Akashvani feed"
                     Log.w(TAG, err)
-                    return@withContext fallbackToCache(err)
+                    return@withContext fallbackToCache(err, httpStatusCode = code)
                 }
                 val body = response.body?.string().orEmpty()
                 val parsed = parseAkashvaniJson(body)
                 if (parsed.isEmpty()) {
-                    val err = "Akashvani response contained no valid stream entries"
+                    val err = "HTTP $code returned empty or invalid Akashvani JSON"
                     Log.w(TAG, err)
-                    return@withContext fallbackToCache(err)
+                    return@withContext fallbackToCache(err, httpStatusCode = code)
                 }
 
                 // Atomic write: never overwrite valid cache with empty/invalid data
@@ -106,13 +134,16 @@ class AkashvaniSyncService(
                     tmpFile.delete()
                 }
                 val now = System.currentTimeMillis()
+                memoryCacheEntries = parsed
+                memoryCacheSyncedAt = now
                 prefs.edit().putLong(KEY_LAST_SYNC_MS, now).apply()
 
-                Log.i(TAG, "Synced ${parsed.size} live Akashvani stations from GitHub")
+                Log.i(TAG, "Synced ${parsed.size} live Akashvani stations from GitHub (HTTP $code)")
                 AkashvaniSyncResult(
                     entries = parsed,
                     syncedAt = now,
                     fromNetwork = true,
+                    httpStatusCode = code,
                     error = null
                 )
             }
@@ -121,16 +152,17 @@ class AkashvaniSyncService(
         } catch (e: Exception) {
             val err = e.localizedMessage ?: "Network error during Akashvani sync"
             Log.w(TAG, "Akashvani sync failed: $err")
-            fallbackToCache(err)
+            fallbackToCache(err, httpStatusCode = 0)
         }
     }
 
-    private suspend fun fallbackToCache(error: String): AkashvaniSyncResult {
+    private suspend fun fallbackToCache(error: String, httpStatusCode: Int): AkashvaniSyncResult {
         val cached = loadCachedStations()
         return AkashvaniSyncResult(
             entries = cached,
             syncedAt = getLastSyncTimestamp(),
             fromNetwork = false,
+            httpStatusCode = httpStatusCode,
             error = error
         )
     }
@@ -141,7 +173,8 @@ class AkashvaniSyncService(
         private const val KEY_LAST_SYNC_MS = "last_akashvani_sync_ms"
         private const val CACHE_FILE_NAME = "akashvani_stations_cache.json"
 
-        const val REFRESH_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes
+        const val PRE_PLAY_CACHE_TTL_MS = 60L * 1000L // 60s short shared pre-playback cache
+        const val REFRESH_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes periodic refresh
         const val UPSTREAM_STATIONS_JSON_URL =
             "https://raw.githubusercontent.com/codito/akashvani/master/stations.json"
 
@@ -185,7 +218,12 @@ class AkashvaniSyncService(
                 val state = (obj["state"] as? String).orEmpty().trim().ifBlank { "NATIONAL" }
                 val language = (obj["language"] as? String).orEmpty().trim()
                 val epgUrl = (obj["epg_url"] as? String).orEmpty().trim()
-                val epgId = (obj["epg_id"] as? String).orEmpty().trim()
+                val epgIdRaw = obj["epg_id"]
+                val epgId = when (epgIdRaw) {
+                    is String -> epgIdRaw.trim()
+                    is Number -> epgIdRaw.toLong().toString()
+                    else -> ""
+                }
 
                 val stableKey = if (epgId.isNotBlank()) {
                     "akashvani:epg:$epgId"

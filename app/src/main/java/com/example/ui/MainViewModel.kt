@@ -1,20 +1,13 @@
 package com.example.ui
 
 import android.app.Activity
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.SharedPreferences
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -22,8 +15,10 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import android.net.ConnectivityManager
@@ -33,14 +28,25 @@ import android.net.NetworkRequest
 import com.example.R
 import com.example.data.AkashvaniSyncService
 import com.example.data.Station
+import com.example.data.StationMerger
 import com.example.data.StationRepository
 import com.example.data.StationSyncDiagnostics
 import com.example.data.StreamStatus
 import com.example.firebase.*
+import android.os.Bundle
+import androidx.media3.session.SessionCommand
 import com.example.playback.PlaybackMode
+import com.example.playback.PlaybackRecoveryPolicy
+import com.example.playback.PlaybackSessionDiagnostics
 import com.example.playback.PlaybackService
+import com.example.playback.WavePlaybackCoordinator
+import com.example.playback.WavePlaybackPreferences
+import com.example.playback.WavePlaybackState
+import com.example.playback.WaveTransportDelegate
 import com.example.playback.WebPlaybackManager
 import com.example.playback.WebSongMetadata
+import com.example.logo.LogoManagerDashboardState
+import com.example.logo.StationLogoManager
 import com.example.scanner.ConcurrencyProfile
 import com.example.scanner.ExportFilter
 import com.example.scanner.ExportFormat
@@ -50,6 +56,10 @@ import com.example.scanner.ScanTarget
 import com.example.scanner.ScannerDashboardState
 import com.example.scanner.ScheduleInterval
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,20 +71,24 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-data class AudioOutputDevice(
-    val id: String,
-    val name: String,
-    val typeName: String,
-    val iconType: String, // "speaker", "headphones", "bluetooth", "cast", "usb"
-    val category: String = "builtin", // "builtin", "bluetooth", "cast"
-    val status: String = "Connected",   // "Connected", "Connecting", "Paired", "Available", "Unavailable"
-    val isConnected: Boolean,
-    val isCurrent: Boolean,
-    val signalStrength: Int = 100,
-    val distance: String = "Direct",
-    val batteryPercent: Int? = null,
-    val isNearbyScan: Boolean = false
-)
+enum class StationStatusFilter(val label: String) {
+    ALL("All"),
+    VERIFIED("Verified"),
+    UNVERIFIED("Unverified"),
+    UNAVAILABLE("Unavailable")
+}
+
+enum class StationSortOrder(val label: String) {
+    DEFAULT("Default"),
+    NAME_ASC("A–Z"),
+    VERIFIED_FIRST("Verified First")
+}
+
+enum class FavoritesSortOrder(val label: String) {
+    RECENTLY_ADDED("Recently Added"),
+    NAME_ASC("Name A–Z"),
+    RECENTLY_PLAYED("Recently Played")
+}
 
 data class StreakData(
     val currentStreak: Int = 18,
@@ -100,8 +114,14 @@ class MainViewModel(
     private val sharedPreferences: SharedPreferences =
         context.getSharedPreferences("wavecast_prefs", Context.MODE_PRIVATE)
 
-    // Player State
+    // Authoritative centralized playback state, diagnostics & preferences
+    val playbackState: StateFlow<WavePlaybackState> = WavePlaybackCoordinator.playbackState
+    val sessionDiagnostics: StateFlow<PlaybackSessionDiagnostics> = WavePlaybackCoordinator.diagnostics
+    val playbackPreferences: StateFlow<WavePlaybackPreferences> = WavePlaybackCoordinator.preferences
+
+    // Player State (derived & synchronized with authoritative playbackState)
     private var mediaController: MediaController? = null
+    private var mediaControllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private val _playbackMode = MutableStateFlow(PlaybackMode.NATIVE)
     val playbackMode: StateFlow<PlaybackMode> = _playbackMode.asStateFlow()
 
@@ -110,6 +130,10 @@ class MainViewModel(
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    // True once the currently selected station has genuinely started playing (preserved across pause)
+    private val _hasCurrentStationStartedPlaying = MutableStateFlow(false)
+    val hasCurrentStationStartedPlaying: StateFlow<Boolean> = _hasCurrentStationStartedPlaying.asStateFlow()
 
     private val _playbackSessionSeconds = MutableStateFlow(0L)
     val playbackSessionSeconds: StateFlow<Long> = _playbackSessionSeconds.asStateFlow()
@@ -129,123 +153,299 @@ class MainViewModel(
 
     // Stations lists & live sync diagnostics
     val stations: StateFlow<List<Station>> = repository.stations
+    val isEssentialStartupReady: StateFlow<Boolean> = repository.isStationsLoaded
     val favoriteStations = repository.favoriteStations
     val recentlyPlayedStations = repository.recentlyPlayedStations
     val syncDiagnostics: StateFlow<StationSyncDiagnostics> = repository.diagnostics
 
-    // Intelligent Silent Radio Health Scanner (completely independent of main radio player)
-    private val healthScanner = RadioHealthScannerEngine(context, repository)
-    val scannerState: StateFlow<ScannerDashboardState> = healthScanner.state
+    // Priority 3 (On-Demand): Lazy-initialized Health Scanner so zero disk I/O runs during cold startup
+    private val healthScannerDelegate = lazy { RadioHealthScannerEngine(context, repository) }
+    private val healthScanner: RadioHealthScannerEngine
+        get() = healthScannerDelegate.value
+    val scannerState: StateFlow<ScannerDashboardState>
+        get() = healthScanner.state
+
+    // Priority 3 (On-Demand): Lazy-initialized Station Logo Manager (strictly isolated from startup critical path)
+    private val logoManagerDelegate = lazy { StationLogoManager(context, repository) }
+    private val logoManager: StationLogoManager
+        get() = logoManagerDelegate.value
+    val logoManagerState: StateFlow<LogoManagerDashboardState>
+        get() = logoManager.state
+
+    // Local, cost-free per-profile Listening History Store & Weighted Recommendation Engine
+    private val listeningHistoryStore by lazy { com.example.recommendation.ListeningHistoryStore(context) }
+    private var activeListeningProfileKey: String = "local_default"
+    private val _listeningProfile = MutableStateFlow(com.example.recommendation.UserListeningProfile())
+    val listeningProfile: StateFlow<com.example.recommendation.UserListeningProfile> = _listeningProfile.asStateFlow()
+
+    fun clearListeningHistoryAndRecommendations() {
+        _listeningProfile.value = listeningHistoryStore.clearProfile(activeListeningProfileKey)
+    }
+
+    fun scanMissingLogos() = logoManager.scanMissingLogos()
+    fun repairBrokenLogos() = logoManager.repairBrokenLogos()
+    fun refreshAllLogos() = logoManager.refreshAllLogos()
+    fun stopLogoScan() = logoManager.stopActiveTask()
+    fun setAutoLogoUpdates(enabled: Boolean) = logoManager.setAutoLogoUpdates(enabled)
+    fun setWifiOnlyLogoDownloads(enabled: Boolean) = logoManager.setWifiOnlyDownloads(enabled)
+    fun clearLogoImageCache() = logoManager.clearImageCache()
+    fun requestLazyLogoResolve(station: Station) {
+        if (!isEssentialStartupReady.value) return
+        logoManager.requestLazyLogoResolve(station)
+    }
+    fun reportRuntimeLogoLoadFailure(station: Station, failedUrl: String) {
+        if (!isEssentialStartupReady.value) return
+        logoManager.reportRuntimeLogoLoadFailure(station, failedUrl)
+    }
 
     // Playback recovery & Akashvani sync jobs
     private var playbackJob: Job? = null
     private var playbackTimeoutJob: Job? = null
+    private var playbackVerificationJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var activeAttemptStationId: Int = -1
+    private var activeAttemptGeneration: Long = 0L
+    private var activeAttemptUrl: String = ""
     private var activeCandidateUrls: List<String> = emptyList()
     private var activeCandidateIndex: Int = 0
     private var airRefreshedForAttempt: Boolean = false
     private var recoveryRetryCount: Int = 0
     private var networkLostDuringPlayback: Boolean = false
+    private var lastHandledRawErrorAt: Long = 0L
 
-    // Search and Filters
+    // Search, Recent Searches, Status Filter & Sorting
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _activeCategory = MutableStateFlow("All Stations")
     val activeCategory: StateFlow<String> = _activeCategory.asStateFlow()
 
-    // Filtered Stations (optimized for 1,600+ stations, supports all categories + Favourites + Recently Played)
+    private val _statusFilter = MutableStateFlow(StationStatusFilter.ALL)
+    val statusFilter: StateFlow<StationStatusFilter> = _statusFilter.asStateFlow()
+
+    private val _stationSortOrder = MutableStateFlow(StationSortOrder.DEFAULT)
+    val stationSortOrder: StateFlow<StationSortOrder> = _stationSortOrder.asStateFlow()
+
+    private val _favoritesSortOrder = MutableStateFlow(FavoritesSortOrder.RECENTLY_ADDED)
+    val favoritesSortOrder: StateFlow<FavoritesSortOrder> = _favoritesSortOrder.asStateFlow()
+
+    private val _recentSearches = MutableStateFlow<List<String>>(
+        sharedPreferences.getString("recent_searches_csv", "")
+            ?.split("|")
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            ?.take(8)
+            ?: emptyList()
+    )
+    val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
+
+    fun setStatusFilter(filter: StationStatusFilter) {
+        _statusFilter.value = filter
+    }
+
+    fun setStationSortOrder(order: StationSortOrder) {
+        _stationSortOrder.value = order
+    }
+
+    fun setFavoritesSortOrder(order: FavoritesSortOrder) {
+        _favoritesSortOrder.value = order
+    }
+
+    fun recordRecentSearch(query: String) {
+        val cleaned = query.trim()
+        if (cleaned.length < 2) return
+        val updated = (listOf(cleaned) + _recentSearches.value.filterNot { it.equals(cleaned, ignoreCase = true) }).take(8)
+        _recentSearches.value = updated
+        sharedPreferences.edit().putString("recent_searches_csv", updated.joinToString("|")).apply()
+    }
+
+    fun removeRecentSearch(query: String) {
+        val updated = _recentSearches.value.filterNot { it.equals(query, ignoreCase = true) }
+        _recentSearches.value = updated
+        sharedPreferences.edit().putString("recent_searches_csv", updated.joinToString("|")).apply()
+    }
+
+    fun clearRecentSearches() {
+        _recentSearches.value = emptyList()
+        sharedPreferences.edit().remove("recent_searches_csv").apply()
+    }
+
+    private val _appLanguage = MutableStateFlow(sharedPreferences.getString("app_language", "English") ?: "English")
+    val appLanguage: StateFlow<String> = _appLanguage.asStateFlow()
+
+    // Intelligent "Suggested for you" recommendations powered by weighted local scoring (30/25/20/15/10)
+    // Stable during browsing; updates on confirmed listening sessions, favorites changes, profile changes, or history reset.
+    val suggestedStations: StateFlow<List<Station>> = combine(
+        stations,
+        favoriteStations,
+        _listeningProfile,
+        _currentStation,
+        _appLanguage
+    ) { all, favs, profile, activeStation, appLang ->
+        com.example.recommendation.LocalRecommendationEngine.generateRecommendations(
+            allStations = all,
+            favoriteStations = favs,
+            profile = profile,
+            currentStationId = activeStation?.id,
+            preferredAppLanguage = appLang,
+            limit = 10
+        )
+    }.flowOn(Dispatchers.Default).stateIn(
+        scope = viewModelScope,
+        started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    // Existing desktop/legacy recommendations alias preserved
+    val recommendedStations: StateFlow<List<Station>> = suggestedStations
+
+    // Contextual "Suggested for you" recommendations for Full-Screen Now Playing:
+    // blends currently playing station similarity with the user's listening history & favorites.
+    val nowPlayingSuggestedStations: StateFlow<List<Station>> = combine(
+        stations,
+        _currentStation,
+        favoriteStations,
+        _listeningProfile,
+        _appLanguage
+    ) { all, activeStation, favs, profile, appLang ->
+        com.example.recommendation.LocalRecommendationEngine.generateNowPlayingRecommendations(
+            allStations = all,
+            currentStation = activeStation,
+            favoriteStations = favs,
+            profile = profile,
+            preferredAppLanguage = appLang,
+            limit = 12
+        )
+    }.flowOn(Dispatchers.Default).stateIn(
+        scope = viewModelScope,
+        started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    // Filtered & sorted Stations (180ms search debounce + off-main-thread filtering for 1,650+ stations)
+    @OptIn(FlowPreview::class)
+    private val debouncedSearchQuery = _searchQuery
+        .debounce { query -> if (query.isBlank()) 0L else 180L }
+        .distinctUntilChanged()
+
+    private val filterCriteria = combine(
+        debouncedSearchQuery,
+        _activeCategory,
+        _statusFilter,
+        _stationSortOrder
+    ) { q, cat, status, sort ->
+        FilterCriteria(q, cat, status, sort)
+    }.distinctUntilChanged()
+
+    private data class FilterCriteria(
+        val query: String,
+        val category: String,
+        val statusFilter: StationStatusFilter,
+        val sortOrder: StationSortOrder
+    )
+
     val filteredStations: StateFlow<List<Station>> = combine(
         stations,
         favoriteStations,
         recentlyPlayedStations,
-        _searchQuery,
-        _activeCategory
-    ) { allStations, favs, recents, query, category ->
+        filterCriteria
+    ) { allStations, favs, recents, criteria ->
+        val category = criteria.category
         val baseList = when (category) {
             "Favourites", "Favorites" -> favs
             "Recently Played" -> recents
             else -> allStations
         }
-        val trimmedQuery = query.trim()
-        baseList.filter { station ->
-            val cat = station.category
-            val lang = station.language
-            val name = station.name
-            val loc = station.location
-            val matchesCategory = when (category) {
-                "All", "All Channels", "All Stations", "Favourites", "Favorites", "Recently Played" -> true
-                "AIR", "All India Radio" -> station.isDynamicAir ||
-                    cat.equals("AIR", ignoreCase = true) ||
-                    cat.contains("All India", ignoreCase = true) ||
-                    name.contains("Akashvani", ignoreCase = true)
-                "Music" -> !cat.contains("News", ignoreCase = true) && !cat.contains("Talk", ignoreCase = true)
-                "FM Radio" -> name.contains("FM", ignoreCase = true) ||
-                    cat.contains("FM", ignoreCase = true) ||
-                    station.slogan.contains("FM", ignoreCase = true)
-                "Bollywood" -> cat.contains("Bollywood", ignoreCase = true) ||
-                    name.contains("Bollywood", ignoreCase = true)
-                "Hindi", "Hindi FM" -> cat.contains("Hindi", ignoreCase = true) ||
-                    lang.contains("Hindi", ignoreCase = true) ||
-                    cat.contains("Bollywood", ignoreCase = true)
-                "Regional Radio" -> cat.equals("Regional Radio", ignoreCase = true) ||
-                    listOf("Tamil", "Telugu", "Malayalam", "Marathi", "Bengali", "Bangla", "Gujarati", "Kannada", "Bhojpuri", "North East", "Assamese", "Odia")
-                        .any { r -> cat.contains(r, ignoreCase = true) || lang.contains(r, ignoreCase = true) }
-                "Retro Music", "Classics & Evergreen" -> cat.contains("Retro", ignoreCase = true) ||
-                    cat.contains("Classic", ignoreCase = true) ||
-                    cat.contains("Evergreen", ignoreCase = true) ||
-                    name.contains("Retro", ignoreCase = true) ||
-                    name.contains("90s", ignoreCase = true) ||
-                    name.contains("80s", ignoreCase = true) ||
-                    name.contains("70s", ignoreCase = true) ||
-                    name.contains("Old", ignoreCase = true)
-                "Devotional", "Bhakti" -> cat.contains("Devotional", ignoreCase = true) ||
-                    cat.contains("Bhakt", ignoreCase = true) ||
-                    name.contains("Bhakti", ignoreCase = true) ||
-                    name.contains("Gurbani", ignoreCase = true) ||
-                    name.contains("Shabad", ignoreCase = true)
-                "Classical" -> cat.contains("Classical", ignoreCase = true) ||
-                    name.contains("Classical", ignoreCase = true) ||
-                    name.contains("Raagam", ignoreCase = true) ||
-                    name.contains("Carnatic", ignoreCase = true) ||
-                    name.contains("Hindustani", ignoreCase = true) ||
-                    name.contains("Ghazal", ignoreCase = true)
-                "Punjabi" -> cat.contains("Punjabi", ignoreCase = true) || lang.contains("Punjabi", ignoreCase = true)
-                "Tamil" -> cat.contains("Tamil", ignoreCase = true) || lang.contains("Tamil", ignoreCase = true)
-                "Malayalam" -> cat.contains("Malayalam", ignoreCase = true) || lang.contains("Malayalam", ignoreCase = true)
-                "Telugu" -> cat.contains("Telugu", ignoreCase = true) || lang.contains("Telugu", ignoreCase = true)
-                "Kannada" -> cat.contains("Kannada", ignoreCase = true) || lang.contains("Kannada", ignoreCase = true)
-                "Bengali", "Bangla" -> cat.contains("Bangla", ignoreCase = true) ||
-                    cat.contains("Bengali", ignoreCase = true) ||
-                    lang.contains("Bengali", ignoreCase = true)
-                "Gujarati" -> cat.contains("Gujarati", ignoreCase = true) || lang.contains("Gujarati", ignoreCase = true)
-                "Marathi" -> cat.contains("Marathi", ignoreCase = true) || lang.contains("Marathi", ignoreCase = true)
-                "Bhojpuri" -> cat.contains("Bhojpuri", ignoreCase = true) ||
-                    lang.contains("Bhojpuri", ignoreCase = true) ||
-                    name.contains("Bhojpuri", ignoreCase = true)
-                "North East" -> cat.contains("North East", ignoreCase = true) || lang.contains("North East", ignoreCase = true)
-                "English" -> cat.contains("English", ignoreCase = true) || lang.contains("English", ignoreCase = true)
-                "International" -> cat.contains("International", ignoreCase = true) ||
-                    cat.contains("English", ignoreCase = true) ||
-                    name.contains("BBC", ignoreCase = true) ||
-                    name.contains("International", ignoreCase = true) ||
-                    (!loc.contains("India", ignoreCase = true) && loc.isNotBlank())
-                "News", "News & Talk" -> cat.contains("News", ignoreCase = true) ||
-                    name.contains("News", ignoreCase = true)
-                "Artist Radio", "Artist Specials" -> cat.contains("Artist", ignoreCase = true)
-                "Community Radio", "Community" -> cat.contains("Community", ignoreCase = true)
-                else -> cat.equals(category, ignoreCase = true) || cat.contains(category, ignoreCase = true)
+        val index = com.example.data.StationSearchIndex.getOrBuild(baseList)
+        val entries = index.entries
+        val categoryLower = category.lowercase()
+        val queryTokens = com.example.data.StationSearchIndex.tokenizeLower(criteria.query)
+        val isAllCategory = category == "All" || category == "All Channels" ||
+            category == "All Stations" || category == "Favourites" ||
+            category == "Favorites" || category == "Recently Played"
+
+        val matchedEntries = ArrayList<com.example.data.StationSearchIndex.IndexedStation>(entries.size)
+        for (i in 0 until entries.size) {
+            val entry = entries[i]
+            val station = entry.station
+
+            val matchesCategory = if (isAllCategory) {
+                true
+            } else {
+                when (category) {
+                    "AIR", "All India Radio" -> entry.isAirCategory
+                    "Music" -> entry.isMusicCategory
+                    "FM Radio" -> entry.isFmCategory
+                    "Bollywood" -> entry.isBollywoodCategory
+                    "Hindi", "Hindi FM" -> entry.isHindiCategory
+                    "Regional Radio" -> entry.isRegionalCategory
+                    "Retro Music", "Classics & Evergreen" -> entry.isRetroCategory
+                    "Devotional", "Bhakti" -> entry.isDevotionalCategory
+                    "Classical" -> entry.isClassicalCategory
+                    "Punjabi" -> entry.catLower.contains("punjabi") || entry.langLower.contains("punjabi")
+                    "Tamil" -> entry.catLower.contains("tamil") || entry.langLower.contains("tamil")
+                    "Malayalam" -> entry.catLower.contains("malayalam") || entry.langLower.contains("malayalam")
+                    "Telugu" -> entry.catLower.contains("telugu") || entry.langLower.contains("telugu")
+                    "Kannada" -> entry.catLower.contains("kannada") || entry.langLower.contains("kannada")
+                    "Bengali", "Bangla" -> entry.catLower.contains("bangla") ||
+                        entry.catLower.contains("bengali") ||
+                        entry.langLower.contains("bengali")
+                    "Gujarati" -> entry.catLower.contains("gujarati") || entry.langLower.contains("gujarati")
+                    "Marathi" -> entry.catLower.contains("marathi") || entry.langLower.contains("marathi")
+                    "Bhojpuri" -> entry.catLower.contains("bhojpuri") ||
+                        entry.langLower.contains("bhojpuri") ||
+                        entry.nameLower.contains("bhojpuri")
+                    "North East" -> entry.catLower.contains("north east") || entry.langLower.contains("north east")
+                    "English" -> entry.catLower.contains("english") || entry.langLower.contains("english")
+                    "International" -> entry.isInternationalCategory
+                    "News", "News & Talk" -> entry.isNewsCategory
+                    "Artist Radio", "Artist Specials" -> entry.catLower.contains("artist")
+                    "Community Radio", "Community" -> entry.catLower.contains("community")
+                    else -> entry.catLower == categoryLower || entry.catLower.contains(categoryLower)
+                }
             }
-            val matchesSearch = trimmedQuery.isEmpty() ||
-                name.contains(trimmedQuery, ignoreCase = true) ||
-                lang.contains(trimmedQuery, ignoreCase = true) ||
-                cat.contains(trimmedQuery, ignoreCase = true) ||
-                loc.contains(trimmedQuery, ignoreCase = true) ||
-                station.slogan.contains(trimmedQuery, ignoreCase = true)
-            matchesCategory && matchesSearch
+            if (!matchesCategory) continue
+
+            val matchesStatus = when (criteria.statusFilter) {
+                StationStatusFilter.ALL -> true
+                StationStatusFilter.VERIFIED -> station.status == StreamStatus.VERIFIED_WORKING
+                StationStatusFilter.UNVERIFIED -> station.status == StreamStatus.UNVERIFIED
+                StationStatusFilter.UNAVAILABLE -> station.status == StreamStatus.TEMPORARILY_UNAVAILABLE ||
+                    station.status == StreamStatus.PLAYBACK_FAILED ||
+                    station.status == StreamStatus.UNSUPPORTED
+            }
+            if (!matchesStatus) continue
+
+            var matchesSearch = true
+            for (t in 0 until queryTokens.size) {
+                if (!entry.matchesTokenLower(queryTokens[t])) {
+                    matchesSearch = false
+                    break
+                }
+            }
+            if (matchesSearch) {
+                matchedEntries.add(entry)
+            }
         }
-    }.stateIn(
+
+        when (criteria.sortOrder) {
+            StationSortOrder.DEFAULT -> matchedEntries.map { it.station }
+            StationSortOrder.NAME_ASC -> matchedEntries
+                .sortedBy { it.nameLower }
+                .map { it.station }
+            StationSortOrder.VERIFIED_FIRST -> matchedEntries
+                .sortedWith(
+                    compareByDescending<com.example.data.StationSearchIndex.IndexedStation> {
+                        it.station.status == StreamStatus.VERIFIED_WORKING
+                    }.thenBy {
+                        it.station.status == StreamStatus.TEMPORARILY_UNAVAILABLE ||
+                            it.station.status == StreamStatus.PLAYBACK_FAILED
+                    }.thenBy { it.nameLower }
+                )
+                .map { it.station }
+        }
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -257,14 +457,72 @@ class MainViewModel(
     )
     val websiteOpenMode: StateFlow<WebsiteOpenMode> = _websiteOpenMode.asStateFlow()
 
-    private val _accentColorId = MutableStateFlow(sharedPreferences.getString("accent_color_id", "orange") ?: "orange")
+    private val _accentColorId = MutableStateFlow(sharedPreferences.getString("accent_color_id", "lavender") ?: "lavender")
     val accentColorId: StateFlow<String> = _accentColorId.asStateFlow()
 
-    private val _appLanguage = MutableStateFlow(sharedPreferences.getString("app_language", "English") ?: "English")
-    val appLanguage: StateFlow<String> = _appLanguage.asStateFlow()
+    private val _themeMode = MutableStateFlow(
+        com.example.ui.mobile.AppThemeMode.fromWire(
+            sharedPreferences.getString("app_theme_mode", com.example.ui.mobile.AppThemeMode.SYSTEM.name)
+        )
+    )
+    val themeMode: StateFlow<com.example.ui.mobile.AppThemeMode> = _themeMode.asStateFlow()
 
-    private val _autoPlayOnLaunch = MutableStateFlow(sharedPreferences.getBoolean("auto_play_on_launch", true))
-    val autoPlayOnLaunch: StateFlow<Boolean> = _autoPlayOnLaunch.asStateFlow()
+    // Mobile Bottom Navigation labels toggle (hidden by default)
+    private val _showMobileNavLabels = MutableStateFlow(
+        sharedPreferences.getBoolean("mobile_show_nav_labels", false)
+    )
+    val showMobileNavLabels: StateFlow<Boolean> = _showMobileNavLabels.asStateFlow()
+
+    // Shared Stations & Favorites layout preference (rectangular LIST by default, persisted permanently)
+    private val _mobileStationsLayoutMode = MutableStateFlow(
+        com.example.ui.mobile.MobileStationsLayoutMode.fromWire(
+            sharedPreferences.getString("mobile_stations_layout_mode", com.example.ui.mobile.MobileStationsLayoutMode.LIST.wireValue)
+        )
+    )
+    val mobileStationsLayoutMode: StateFlow<com.example.ui.mobile.MobileStationsLayoutMode> =
+        _mobileStationsLayoutMode.asStateFlow()
+
+    // Customizable Startup Animation preference (Wave Motion default for new users; Classic preserved for existing users)
+    private val _startupAnimationMode = MutableStateFlow(resolveInitialStartupAnimationMode())
+    val startupAnimationMode: StateFlow<StartupAnimationMode> = _startupAnimationMode.asStateFlow()
+
+    private fun resolveInitialStartupAnimationMode(): StartupAnimationMode {
+        val saved = sharedPreferences.getString(StartupAnimationPolicy.PREF_KEY_STARTUP_ANIMATION, null)
+        val isExistingUser = sharedPreferences.contains(StartupAnimationPolicy.PREF_KEY_HAS_LAUNCHED_BEFORE) ||
+            sharedPreferences.contains("username") ||
+            sharedPreferences.contains("accent_color_id") ||
+            sharedPreferences.contains("app_theme_mode") ||
+            sharedPreferences.contains("mobile_stations_layout_mode")
+        val resolved = StartupAnimationPolicy.resolveInitialMode(
+            savedModeId = saved,
+            isExistingUserWithoutPref = isExistingUser
+        )
+        if (!sharedPreferences.contains(StartupAnimationPolicy.PREF_KEY_HAS_LAUNCHED_BEFORE)) {
+            sharedPreferences.edit()
+                .putBoolean(StartupAnimationPolicy.PREF_KEY_HAS_LAUNCHED_BEFORE, true)
+                .apply()
+        }
+        return resolved
+    }
+
+    fun setStartupAnimationMode(mode: StartupAnimationMode) {
+        if (_startupAnimationMode.value == mode) return
+        _startupAnimationMode.value = mode
+        sharedPreferences.edit()
+            .putString(StartupAnimationPolicy.PREF_KEY_STARTUP_ANIMATION, mode.id)
+            .putBoolean(StartupAnimationPolicy.PREF_KEY_HAS_LAUNCHED_BEFORE, true)
+            .apply()
+
+        val uid = (authService.authState.value as? UserAuthState.SignedIn)?.uid ?: return
+        viewModelScope.launch {
+            val fallback = buildCurrentCloudProfile(uid)
+            firestoreService.updateStartupAnimationPreference(
+                uid = uid,
+                startupAnimation = mode.id,
+                fallbackProfile = fallback
+            )
+        }
+    }
 
     private val _fontSizeOption = MutableStateFlow(sharedPreferences.getString("font_size_option", "Medium") ?: "Medium")
     val fontSizeOption: StateFlow<String> = _fontSizeOption.asStateFlow()
@@ -359,29 +617,42 @@ class MainViewModel(
     }
 
     private val _userAvatarSeed = MutableStateFlow(
-        sharedPreferences.getString("avatar_seed", null)?.takeIf { it != "Unknown" && it.isNotBlank() } ?: "NeonBoy"
+        sharedPreferences.getString("avatar_seed", null)?.takeIf { it != "Unknown" && it.isNotBlank() } ?: "aurora"
     )
     val userAvatarSeed: StateFlow<String> = _userAvatarSeed.asStateFlow()
+
+    private val _userAvatarPreference = MutableStateFlow(
+        com.example.ui.mobile.UserAvatarPreference(
+            avatarType = AvatarType.fromId(sharedPreferences.getString("avatar_type", AvatarType.GOOGLE.id)),
+            selectedAvatarId = PredefinedAvatar.fromIdOrDefault(
+                sharedPreferences.getString("selected_avatar_id", PredefinedAvatar.DEFAULT.id)
+            ).id,
+            cloudPhotoUrl = sharedPreferences.getString("cloud_photo_url", "").orEmpty()
+        )
+    )
+    val userAvatarPreference: StateFlow<com.example.ui.mobile.UserAvatarPreference> = _userAvatarPreference.asStateFlow()
+
+    private fun persistAvatarPreferenceLocally(pref: com.example.ui.mobile.UserAvatarPreference) {
+        if (_userAvatarPreference.value != pref) {
+            _userAvatarPreference.value = pref
+        }
+        sharedPreferences.edit()
+            .putString("avatar_type", pref.avatarType.id)
+            .putString("selected_avatar_id", pref.selectedAvatarId)
+            .putString("cloud_photo_url", pref.cloudPhotoUrl)
+            .apply()
+    }
 
     private val _volume = MutableStateFlow(sharedPreferences.getFloat("volume", 0.7f))
     val volume: StateFlow<Float> = _volume.asStateFlow()
 
-    // Audio Output & Nearby Devices State
-    private val _audioDevices = MutableStateFlow<List<AudioOutputDevice>>(emptyList())
-    val audioDevices: StateFlow<List<AudioOutputDevice>> = _audioDevices.asStateFlow()
-
-    private val _activeAudioDevice = MutableStateFlow(
-        AudioOutputDevice("phone_speaker", "Phone Loudspeaker", "Built-In Speaker", "speaker", category = "builtin", status = "Connected", isConnected = true, isCurrent = true, signalStrength = 100, distance = "Internal Output")
-    )
-    val activeAudioDevice: StateFlow<AudioOutputDevice> = _activeAudioDevice.asStateFlow()
-
-    private val _isScanningNearby = MutableStateFlow(false)
-    val isScanningNearby: StateFlow<Boolean> = _isScanningNearby.asStateFlow()
-
     // Sleep Timer & Player State Extensions
     private var sleepTimerJob: kotlinx.coroutines.Job? = null
-    private val _sleepTimerRemaining = MutableStateFlow(0) // minutes
+    private val _sleepTimerRemaining = MutableStateFlow(0) // minutes (rounded up for legacy displays)
     val sleepTimerRemaining: StateFlow<Int> = _sleepTimerRemaining.asStateFlow()
+
+    private val _sleepTimerRemainingSeconds = MutableStateFlow(0) // exact seconds for live Now Playing countdown
+    val sleepTimerRemainingSeconds: StateFlow<Int> = _sleepTimerRemainingSeconds.asStateFlow()
 
     private val _isShuffleEnabled = MutableStateFlow(false)
     val isShuffleEnabled: StateFlow<Boolean> = _isShuffleEnabled.asStateFlow()
@@ -414,34 +685,130 @@ class MainViewModel(
     private var audioFxSupported: Boolean = true
 
     // Firebase Auth & Cloud Firestore Services
-    // Firebase is optional. Core radio features run locally when no Firebase project is configured.
-    private val firebaseEnabled = FirebaseManager.isConfigured()
-    private val authService: FirebaseAuthService? = if (firebaseEnabled) {
-        runCatching { FirebaseAuthService(context, viewModelScope) }.getOrNull()
-    } else null
-    private val firestoreService: FirestoreSyncService? = if (firebaseEnabled) {
-        runCatching { FirestoreSyncService(context, viewModelScope) }.getOrNull()
-    } else null
+    val authService = FirebaseAuthService(context, viewModelScope)
+    val firestoreService = FirestoreSyncService(context, viewModelScope)
 
-    val userAuthState: StateFlow<UserAuthState> =
-        authService?.authState ?: MutableStateFlow(UserAuthState.SignedOut)
-    val firestoreSyncStatus: StateFlow<SyncStatus> =
-        firestoreService?.syncStatus ?: MutableStateFlow(SyncStatus.Idle)
+    val userAuthState: StateFlow<UserAuthState> = authService.authState
+    val firestoreSyncStatus: StateFlow<SyncStatus> = firestoreService.syncStatus
 
     val isFirebaseConfigured: Boolean
-        get() = firebaseEnabled && authService != null && firestoreService != null
+        get() = FirebaseManager.isConfigured()
 
     fun getWebClientId(): String? = FirebaseManager.getWebClientId(context)
 
+    @Volatile
+    private var deferredInitStarted: Boolean = false
+
     init {
+        // Priority 1 (Essential, fast, non-blocking, zero network):
+        // Preferences are already pre-loaded in WaveRadioApp.onCreate(); loadPreferences is a fast no-op guard here.
+        WavePlaybackCoordinator.loadPreferences(context)
+        AdaptivePerformanceCoordinator.loadPreference(context)
+        registerPlaybackTransportDelegate()
+        observeCurrentStationFavoriteStatus()
+
+        // On warm start / background resume where PlaybackService is ALREADY alive, reconnect immediately
+        // so active background radio playback stays in sync with zero Media3 restart.
+        // On a genuinely fresh cold launch, defer MediaController binding until Home is interactive or Play is tapped.
+        if (WavePlaybackCoordinator.diagnostics.value.serviceAlive) {
+            setupMediaController()
+        }
+
+        // Load local listening history profile off the main thread immediately in parallel with splash/Home
+        viewModelScope.launch(Dispatchers.IO) {
+            _listeningProfile.value = listeningHistoryStore.loadProfile(activeListeningProfileKey)
+        }
+    }
+
+    /**
+     * Priority 2 (Post-Home-interactive):
+     * Invoked once Home becomes visible and interactive (after splash dismissal or immediately on NONE/warm start).
+     * Starts non-essential background services (Media3 controller bind if idle, Firestore sync, throttled Firebase
+     * profile reload, Akashvani stale-cache refresh, network monitor) without blocking cold startup.
+     */
+    fun onHomeInteractive() {
+        if (deferredInitStarted) return
+        deferredInitStarted = true
         setupMediaController()
-        registerAudioRouteListener()
         registerNetworkRecoveryListener()
-        refreshAudioDevices(context)
         startListeningTimer()
         initWebPlayback()
         initFirebaseAuthSync()
+        authService.refreshCurrentUserProfile(force = false)
         startPeriodicAkashvaniSync()
+        repository.scheduleDeferredAkashvaniSyncIfStale()
+        observeCurrentStationLogoUpdates()
+    }
+
+    private fun registerPlaybackTransportDelegate() {
+        WavePlaybackCoordinator.transportDelegate = object : WaveTransportDelegate {
+            override fun onNextStationRequested() {
+                viewModelScope.launch(Dispatchers.Main) { nextStation() }
+            }
+            override fun onPreviousStationRequested() {
+                viewModelScope.launch(Dispatchers.Main) { prevStation() }
+            }
+            override fun onRetryCurrentStationRequested() {
+                viewModelScope.launch(Dispatchers.Main) { retryCurrentStation() }
+            }
+            override fun onToggleCurrentFavoriteRequested() {
+                _currentStation.value?.let { toggleFavorite(it.id) }
+            }
+            override fun onExplicitStopRequested() {
+                viewModelScope.launch(Dispatchers.Main) { stopPlaybackExplicitly() }
+            }
+        }
+        WavePlaybackCoordinator.onRawPlayerError = { stationId, error ->
+            viewModelScope.launch(Dispatchers.Main) {
+                val now = System.currentTimeMillis()
+                if (now - lastHandledRawErrorAt < 400L) return@launch
+                val activeId = _currentStation.value?.id ?: -1
+                if (stationId != -1 && activeId != -1 && stationId != activeId) return@launch
+                lastHandledRawErrorAt = now
+                handleExoPlaybackException(error)
+            }
+        }
+    }
+
+    private fun observeCurrentStationFavoriteStatus() {
+        viewModelScope.launch {
+            combine(_currentStation, favoriteStations) { current, favs ->
+                current != null && favs.any { it.id == current.id }
+            }.collect { isFav ->
+                WavePlaybackCoordinator.setCurrentStationFavorite(isFav)
+                val cur = _currentStation.value
+                if (cur != null) {
+                    syncStatusToPlaybackService(
+                        state = playbackState.value,
+                        station = cur,
+                        errorText = _playbackErrorMessage.value,
+                        isFavorite = isFav
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshUserProfile() {
+        authService.refreshCurrentUserProfile()
+    }
+
+    private fun observeCurrentStationLogoUpdates() {
+        viewModelScope.launch {
+            repository.stations.collect { list ->
+                val cur = _currentStation.value ?: return@collect
+                val latest = list.firstOrNull { it.id == cur.id } ?: return@collect
+                if (latest.logo != cur.logo || latest.image != cur.image) {
+                    val updated = cur.copy(logo = latest.logo, image = latest.image)
+                    _currentStation.value = updated
+                    syncStatusToPlaybackService(
+                        state = playbackState.value,
+                        station = updated,
+                        errorText = _playbackErrorMessage.value
+                    )
+                }
+            }
+        }
     }
 
     private fun startPeriodicAkashvaniSync() {
@@ -454,12 +821,16 @@ class MainViewModel(
     }
 
     fun onAppForegrounded() {
+        // Skip network checks during cold start onStart(); run only on genuine background resume after Home is live
+        if (!deferredInitStarted) return
         if (repository.isAkashvaniStale()) {
             viewModelScope.launch {
-                repository.syncAkashvani(force = true)
+                repository.syncAkashvani(force = false)
             }
         }
-        healthScanner.checkScheduledScanOnForeground()
+        if (healthScannerDelegate.isInitialized()) {
+            healthScanner.checkScheduledScanOnForeground()
+        }
     }
 
     fun refreshAkashvaniNow() {
@@ -543,13 +914,69 @@ class MainViewModel(
         return healthScanner.buildExportContent(format, filter)
     }
 
+    private fun isNetworkConnected(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun syncStatusToPlaybackService(
+        state: WavePlaybackState,
+        station: Station? = _currentStation.value,
+        errorText: String? = null,
+        isFavorite: Boolean = WavePlaybackCoordinator.currentStationIsFavorite.value
+    ) {
+        try {
+            val intent = Intent(context, PlaybackService::class.java).apply {
+                action = PlaybackService.ACTION_SYNC_PLAYBACK_STATUS
+                putExtra(PlaybackService.EXTRA_STATE_NAME, state.name)
+                if (!errorText.isNullOrBlank()) {
+                    putExtra(PlaybackService.EXTRA_ERROR_TEXT, errorText)
+                }
+                putExtra(PlaybackService.EXTRA_IS_FAVORITE, isFavorite)
+                if (station != null) {
+                    putExtra(PlaybackService.EXTRA_STATION_ID, station.id)
+                    putExtra(PlaybackService.EXTRA_STATION_NAME, station.name)
+                    putExtra(PlaybackService.EXTRA_STATION_CATEGORY, station.category)
+                    putExtra(PlaybackService.EXTRA_STATION_LOGO, station.logo)
+                }
+            }
+            context.startService(intent)
+        } catch (e: Exception) {
+            Log.d("MainViewModel", "PlaybackService status sync skipped: ${e.message}")
+        }
+    }
+
     private fun registerNetworkRecoveryListener() {
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    if (_isPlaying.value || _isLoading.value) {
-                        networkLostDuringPlayback = true
+                    viewModelScope.launch(Dispatchers.Main) {
+                        if (!isNetworkConnected()) {
+                            val currentState = playbackState.value
+                            if (_isPlaying.value || _isLoading.value || currentState.isLoadingOrRecovering) {
+                                networkLostDuringPlayback = true
+                                _isPlaying.value = false
+                                _isLoading.value = false
+                                val err = "Network unavailable — waiting for connection"
+                                _playbackErrorMessage.value = err
+                                WavePlaybackCoordinator.setPlaybackState(
+                                    WavePlaybackState.NETWORK_UNAVAILABLE,
+                                    errorReason = err
+                                )
+                                syncStatusToPlaybackService(
+                                    state = WavePlaybackState.NETWORK_UNAVAILABLE,
+                                    station = _currentStation.value,
+                                    errorText = err
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -557,11 +984,14 @@ class MainViewModel(
                     if (repository.isAkashvaniStale()) {
                         viewModelScope.launch { repository.syncAkashvani(force = true) }
                     }
-                    if (networkLostDuringPlayback) {
+                    val shouldAutoReconnect = playbackPreferences.value.autoReconnectEnabled &&
+                        (networkLostDuringPlayback || playbackState.value == WavePlaybackState.NETWORK_UNAVAILABLE)
+                    if (shouldAutoReconnect) {
                         networkLostDuringPlayback = false
                         val station = _currentStation.value
                         if (station != null && _playbackMode.value == PlaybackMode.NATIVE) {
                             viewModelScope.launch(Dispatchers.Main) {
+                                WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.RECONNECTING)
                                 playStation(station)
                             }
                         }
@@ -579,20 +1009,33 @@ class MainViewModel(
     }
 
     private fun initFirebaseAuthSync() {
-        val auth = authService ?: return
-        val firestore = firestoreService ?: return
         viewModelScope.launch {
-            auth.authState.collect { state ->
+            authService.authState.collect { state ->
                 when (state) {
                     is UserAuthState.SignedIn -> {
+                        activeListeningProfileKey = state.uid
+                        _listeningProfile.value = listeningHistoryStore.loadProfile(activeListeningProfileKey)
                         if (state.displayName.isNotBlank() && (_userName.value == "User" || _userName.value.isBlank())) {
                             _userName.value = state.displayName
                             sharedPreferences.edit().putString("username", state.displayName).apply()
                         }
+                        val authPhoto = state.photoUrl?.trim().orEmpty()
+                        if (authPhoto.isNotBlank() && _userAvatarPreference.value.cloudPhotoUrl != authPhoto) {
+                            persistAvatarPreferenceLocally(
+                                _userAvatarPreference.value.copy(cloudPhotoUrl = authPhoto)
+                            )
+                        }
                         syncWithFirestore(state.uid)
                     }
                     is UserAuthState.SignedOut -> {
-                        firestore.stopListening()
+                        activeListeningProfileKey = "local_default"
+                        _listeningProfile.value = listeningHistoryStore.loadProfile(activeListeningProfileKey)
+                        firestoreService.stopListening()
+                        if (_userAvatarPreference.value.cloudPhotoUrl.isNotBlank()) {
+                            persistAvatarPreferenceLocally(
+                                _userAvatarPreference.value.copy(cloudPhotoUrl = "")
+                            )
+                        }
                     }
                     else -> Unit
                 }
@@ -601,31 +1044,47 @@ class MainViewModel(
     }
 
     fun triggerCloudSync() {
-        val authState = authService?.authState?.value ?: return
+        val authState = authService.authState.value
         if (authState is UserAuthState.SignedIn) {
             syncWithFirestore(authState.uid, forceUpload = true)
         }
     }
 
+    private fun applyCloudAvatarPreference(cloudData: CloudUserData) {
+        val authPhoto = (authService.authState.value as? UserAuthState.SignedIn)?.photoUrl?.trim().orEmpty()
+        val resolvedCloudPhoto = cloudData.photoURL.trim().ifBlank { authPhoto }
+        val resolvedType = AvatarType.fromId(cloudData.avatarType)
+        val resolvedAvatarId = PredefinedAvatar.fromIdOrDefault(cloudData.selectedAvatarId).id
+        val nextPref = com.example.ui.mobile.UserAvatarPreference(
+            avatarType = resolvedType,
+            selectedAvatarId = resolvedAvatarId,
+            cloudPhotoUrl = resolvedCloudPhoto
+        )
+        if (_userAvatarPreference.value != nextPref) {
+            persistAvatarPreferenceLocally(nextPref)
+        }
+    }
+
     private fun syncWithFirestore(uid: String, forceUpload: Boolean = false) {
         viewModelScope.launch {
-            val firestore = firestoreService ?: return@launch
-            val result = firestore.fetchUserData(uid)
+            val result = firestoreService.fetchUserData(uid)
             val cloudData = result.getOrNull()
 
             if (cloudData != null && !forceUpload) {
-                if (cloudData.displayName.isNotBlank()) {
+                if (cloudData.displayName.isNotBlank() && cloudData.displayName != _userName.value) {
                     _userName.value = cloudData.displayName
                     sharedPreferences.edit().putString("username", cloudData.displayName).apply()
                 }
-                if (cloudData.tagline.isNotBlank()) {
+                if (cloudData.tagline.isNotBlank() && cloudData.tagline != _userTagline.value) {
                     _userTagline.value = cloudData.tagline
                     sharedPreferences.edit().putString("user_tagline", cloudData.tagline).apply()
                 }
-                if (cloudData.avatarSeed.isNotBlank()) {
+                if (cloudData.avatarSeed.isNotBlank() && cloudData.avatarSeed != _userAvatarSeed.value) {
                     _userAvatarSeed.value = cloudData.avatarSeed
                     sharedPreferences.edit().putString("avatar_seed", cloudData.avatarSeed).apply()
                 }
+                applyCloudAvatarPreference(cloudData)
+                applyCloudStartupAnimationPreference(cloudData.startupAnimation)
                 if (cloudData.favorites.isNotEmpty()) {
                     for (favId in cloudData.favorites) {
                         repository.addFavorite(favId)
@@ -644,65 +1103,152 @@ class MainViewModel(
             }
 
             // Real-time snapshot sync from Firestore
-            firestore.startListeningToUserData(uid) { updatedCloudData ->
+            firestoreService.startListeningToUserData(uid) { updatedCloudData ->
                 if (updatedCloudData.displayName.isNotBlank() && updatedCloudData.displayName != _userName.value) {
                     _userName.value = updatedCloudData.displayName
+                    sharedPreferences.edit().putString("username", updatedCloudData.displayName).apply()
                 }
                 if (updatedCloudData.tagline.isNotBlank() && updatedCloudData.tagline != _userTagline.value) {
                     _userTagline.value = updatedCloudData.tagline
+                    sharedPreferences.edit().putString("user_tagline", updatedCloudData.tagline).apply()
                 }
                 if (updatedCloudData.avatarSeed.isNotBlank() && updatedCloudData.avatarSeed != _userAvatarSeed.value) {
                     _userAvatarSeed.value = updatedCloudData.avatarSeed
+                    sharedPreferences.edit().putString("avatar_seed", updatedCloudData.avatarSeed).apply()
                 }
+                applyCloudAvatarPreference(updatedCloudData)
+                applyCloudStartupAnimationPreference(updatedCloudData.startupAnimation)
             }
         }
     }
 
+    private fun applyCloudStartupAnimationPreference(cloudModeId: String) {
+        val parsed = StartupAnimationMode.fromId(cloudModeId) ?: return
+        if (_startupAnimationMode.value != parsed) {
+            _startupAnimationMode.value = parsed
+            sharedPreferences.edit()
+                .putString(StartupAnimationPolicy.PREF_KEY_STARTUP_ANIMATION, parsed.id)
+                .putBoolean(StartupAnimationPolicy.PREF_KEY_HAS_LAUNCHED_BEFORE, true)
+                .apply()
+        }
+    }
+
+    private suspend fun buildCurrentCloudProfile(targetUid: String): CloudUserData {
+        val favs = repository.favoriteStations.first()
+        val favIds = favs.map { it.id }
+        val streak = _streakData.value
+        val signedIn = authService.authState.value as? UserAuthState.SignedIn
+        val pref = _userAvatarPreference.value
+        val bestPhotoUrl = signedIn?.photoUrl?.trim().orEmpty().ifBlank { pref.cloudPhotoUrl }
+        return CloudUserData(
+            uid = targetUid,
+            displayName = _userName.value,
+            tagline = _userTagline.value,
+            avatarSeed = _userAvatarSeed.value,
+            email = signedIn?.email ?: "",
+            photoURL = bestPhotoUrl,
+            avatarType = pref.avatarType.id,
+            selectedAvatarId = pref.selectedAvatarId,
+            startupAnimation = _startupAnimationMode.value.id,
+            favorites = favIds,
+            streakDays = streak.currentStreak,
+            longestStreakDays = streak.longestStreak,
+            totalListeningSeconds = streak.totalListeningSeconds,
+            liveSessionsCount = _liveSessionsCount.value,
+            eqKnobs = _eqKnobs.value,
+            lastSyncedAt = System.currentTimeMillis()
+        )
+    }
+
     fun uploadLocalDataToCloud(uid: String? = null) {
-        val firestore = firestoreService ?: return
-        val auth = authService ?: return
-        val targetUid = uid ?: (auth.authState.value as? UserAuthState.SignedIn)?.uid ?: return
+        val targetUid = uid ?: (authService.authState.value as? UserAuthState.SignedIn)?.uid ?: return
         viewModelScope.launch {
-            val favs = repository.favoriteStations.first()
-            val favIds = favs.map { it.id }
-            val streak = _streakData.value
-            val cloudData = CloudUserData(
-                uid = targetUid,
-                displayName = _userName.value,
-                tagline = _userTagline.value,
-                avatarSeed = _userAvatarSeed.value,
-                email = (auth.authState.value as? UserAuthState.SignedIn)?.email ?: "",
-                favorites = favIds,
-                streakDays = streak.currentStreak,
-                longestStreakDays = streak.longestStreak,
-                totalListeningSeconds = streak.totalListeningSeconds,
-                liveSessionsCount = _liveSessionsCount.value,
-                eqKnobs = _eqKnobs.value,
-                lastSyncedAt = System.currentTimeMillis()
+            val cloudData = buildCurrentCloudProfile(targetUid)
+            firestoreService.saveUserData(cloudData)
+        }
+    }
+
+    /**
+     * Immediately switches the user's profile avatar to one of the bundled predefined
+     * avatars (Aurora, Wave, Eclipse), caches locally for offline use, and syncs
+     * only the changed avatar fields to Firestore under the authenticated user's UID.
+     */
+    fun selectPredefinedAvatar(avatar: PredefinedAvatar) {
+        val current = _userAvatarPreference.value
+        if (current.avatarType == AvatarType.PRESET && current.selectedAvatarId == avatar.id) return
+
+        val signedIn = authService.authState.value as? UserAuthState.SignedIn
+        val preservedPhotoUrl = signedIn?.photoUrl?.trim().orEmpty().ifBlank { current.cloudPhotoUrl }
+        val updated = current.copy(
+            avatarType = AvatarType.PRESET,
+            selectedAvatarId = avatar.id,
+            cloudPhotoUrl = preservedPhotoUrl
+        )
+        persistAvatarPreferenceLocally(updated)
+        _userAvatarSeed.value = avatar.id
+        sharedPreferences.edit().putString("avatar_seed", avatar.id).apply()
+
+        val uid = signedIn?.uid ?: return
+        viewModelScope.launch {
+            val fallback = buildCurrentCloudProfile(uid)
+            firestoreService.updateAvatarPreference(
+                uid = uid,
+                photoURL = preservedPhotoUrl,
+                avatarType = AvatarType.PRESET,
+                selectedAvatarId = avatar.id,
+                fallbackProfile = fallback
             )
-            firestore.saveUserData(cloudData)
+        }
+    }
+
+    /**
+     * Switches the user's profile picture back to their Firebase Authentication Google photo
+     * without modifying the actual Google account profile picture.
+     */
+    fun selectGoogleProfilePicture() {
+        val signedIn = authService.authState.value as? UserAuthState.SignedIn ?: return
+        val googlePhoto = signedIn.photoUrl?.trim().orEmpty().ifBlank { _userAvatarPreference.value.cloudPhotoUrl }
+        if (googlePhoto.isBlank()) return
+
+        val current = _userAvatarPreference.value
+        if (current.avatarType == AvatarType.GOOGLE && current.cloudPhotoUrl == googlePhoto) return
+
+        val updated = current.copy(
+            avatarType = AvatarType.GOOGLE,
+            cloudPhotoUrl = googlePhoto
+        )
+        persistAvatarPreferenceLocally(updated)
+
+        viewModelScope.launch {
+            val fallback = buildCurrentCloudProfile(signedIn.uid)
+            firestoreService.updateAvatarPreference(
+                uid = signedIn.uid,
+                photoURL = googlePhoto,
+                avatarType = AvatarType.GOOGLE,
+                selectedAvatarId = updated.selectedAvatarId,
+                fallbackProfile = fallback
+            )
         }
     }
 
     fun signInWithGoogle(activity: Activity) {
         viewModelScope.launch {
-            authService?.signInWithGoogle(activity)
+            authService.signInWithGoogle(activity)
         }
     }
 
     fun attemptAutoSignIn(activity: Activity) {
-        authService?.attemptAutoSignIn(activity)
+        authService.attemptAutoSignIn(activity)
     }
 
     fun signOut() {
-        val auth = authService ?: return
-        auth.signOut(beforeSignOut = {
-            firestoreService?.stopListening()
+        authService.signOut(beforeSignOut = {
+            firestoreService.stopListening()
         })
     }
 
     fun clearAuthError() {
-        authService?.clearError()
+        authService.clearError()
     }
 
     private fun initWebPlayback() {
@@ -714,56 +1260,11 @@ class MainViewModel(
         }
     }
 
-    private fun registerAudioRouteListener() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            try {
-                audioManager?.registerAudioDeviceCallback(object : AudioDeviceCallback() {
-                    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                        refreshAudioDevices(context)
-                    }
-                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                        refreshAudioDevices(context)
-                    }
-                }, Handler(Looper.getMainLooper()))
-            } catch (e: Exception) {
-                Log.e("MainViewModel", "Register AudioDeviceCallback error: ${e.message}")
-            }
-        }
-
-        try {
-            val filter = IntentFilter().apply {
-                addAction(Intent.ACTION_HEADSET_PLUG)
-                addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED)
-                addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED)
-                addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
-                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(object : BroadcastReceiver() {
-                    override fun onReceive(c: Context?, intent: Intent?) {
-                        refreshAudioDevices(context)
-                    }
-                }, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                context.registerReceiver(object : BroadcastReceiver() {
-                    override fun onReceive(c: Context?, intent: Intent?) {
-                        refreshAudioDevices(context)
-                    }
-                }, filter)
-            }
-        } catch (e: Exception) {
-            Log.e("MainViewModel", "Register Receiver error: ${e.message}")
-        }
-    }
-
-    private fun initPhysicalAudioEffects() {
-        // Effects are safely bound to active audio playback sessions in PlaybackService
-    }
-
     private fun setupMediaController() {
+        if (mediaController != null || mediaControllerFuture != null) return
         val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
+        mediaControllerFuture = controllerFuture
         controllerFuture.addListener({
             try {
                 mediaController = controllerFuture.get()
@@ -773,42 +1274,68 @@ class MainViewModel(
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
                             _isPlaying.value = isPlaying
                             if (isPlaying) {
+                                _hasCurrentStationStartedPlaying.value = true
                                 playbackTimeoutJob?.cancel()
+                                networkLostDuringPlayback = false
                                 _isLoading.value = false
                                 _playbackErrorMessage.value = null
+                                repository.clearPlaybackFailureDiagnostic()
+                                WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PLAYING)
                                 val active = _currentStation.value
                                 if (active != null) {
-                                    val usedUrl = activeCandidateUrls.getOrNull(activeCandidateIndex)
-                                    val promoted = usedUrl != null && !usedUrl.equals(active.url, ignoreCase = true)
-                                    val reorderedAlts = if (promoted && usedUrl != null) {
-                                        activeCandidateUrls.filterNot { it == usedUrl }
-                                    } else {
-                                        null
-                                    }
-                                    repository.updateStationStatus(
-                                        stationId = active.id,
-                                        status = StreamStatus.VERIFIED_WORKING,
-                                        note = if (promoted) {
-                                            "Repaired & live audio decoded via alternate stream"
-                                        } else {
-                                            "Verified live audio playback"
-                                        },
-                                        verifiedAt = System.currentTimeMillis(),
-                                        promotedUrl = if (promoted) usedUrl else null,
-                                        updatedAlternates = reorderedAlts,
-                                        repaired = promoted
-                                    )
-                                    repository.getStationById(active.id)?.let { updated ->
-                                        _currentStation.value = updated
-                                    }
+                                    syncStatusToPlaybackService(WavePlaybackState.PLAYING, active)
+                                    startSixtySecondPlaybackVerification(active.id, activeAttemptUrl.ifBlank { active.url })
+                                }
+                            } else {
+                                playbackVerificationJob?.cancel()
+                                val curState = playbackState.value
+                                if (!curState.isRecoverableFailure &&
+                                    !curState.isLoadingOrRecovering &&
+                                    curState != WavePlaybackState.EXPLICITLY_STOPPED &&
+                                    curState != WavePlaybackState.IDLE &&
+                                    controller.playbackState == Player.STATE_READY &&
+                                    !controller.playWhenReady
+                                ) {
+                                    WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PAUSED)
+                                    syncStatusToPlaybackService(WavePlaybackState.PAUSED, _currentStation.value)
                                 }
                             }
                         }
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
-                            _isLoading.value = playbackState == Player.STATE_BUFFERING
-                            if (playbackState == Player.STATE_READY) {
-                                playbackTimeoutJob?.cancel()
+                            val currentWaveState = this@MainViewModel.playbackState.value
+                            when (playbackState) {
+                                Player.STATE_BUFFERING -> {
+                                    _isLoading.value = true
+                                    if (!currentWaveState.isRecoverableFailure &&
+                                        currentWaveState != WavePlaybackState.RECONNECTING &&
+                                        currentWaveState != WavePlaybackState.SWITCHING_STATION
+                                    ) {
+                                        WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.BUFFERING)
+                                        syncStatusToPlaybackService(WavePlaybackState.BUFFERING, _currentStation.value)
+                                    }
+                                }
+                                Player.STATE_READY -> {
+                                    playbackTimeoutJob?.cancel()
+                                    if (!currentWaveState.isRecoverableFailure) {
+                                        _isLoading.value = false
+                                        if (controller.isPlaying) {
+                                            _hasCurrentStationStartedPlaying.value = true
+                                            WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PLAYING)
+                                        } else if (currentWaveState != WavePlaybackState.EXPLICITLY_STOPPED) {
+                                            WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PAUSED)
+                                        }
+                                    }
+                                }
+                                Player.STATE_IDLE -> {
+                                    if (!currentWaveState.isRecoverableFailure &&
+                                        !currentWaveState.isLoadingOrRecovering
+                                    ) {
+                                        _isLoading.value = false
+                                        _isPlaying.value = false
+                                    }
+                                }
+                                else -> Unit
                             }
                         }
 
@@ -818,12 +1345,18 @@ class MainViewModel(
                                 val found = repository.getStationById(id)
                                 if (found != null && found.id != _currentStation.value?.id) {
                                     _currentStation.value = found
+                                    _hasCurrentStationStartedPlaying.value = false
                                     activeAttemptStationId = found.id
+                                    activeAttemptUrl = found.url
                                     activeCandidateUrls = found.allCandidateUrls()
                                     activeCandidateIndex = 0
                                     airRefreshedForAttempt = false
                                     recoveryRetryCount = 0
+                                    playbackVerificationJob?.cancel()
                                     sharedPreferences.edit().putInt("last_played_station_id", found.id).apply()
+                                    WavePlaybackCoordinator.updateActiveStationInfo(
+                                        found.id, found.name, found.category, found.url
+                                    )
                                     val currentStreakObj = _streakData.value
                                     val updatedPlayedSet = currentStreakObj.playedStationIds + found.id
                                     _streakData.value = currentStreakObj.copy(
@@ -834,31 +1367,65 @@ class MainViewModel(
                                     viewModelScope.launch {
                                         repository.addRecent(found.id)
                                     }
+                                    // If user skipped via lock-screen Next/Prev onto an AIR station, ensure fresh live URL
+                                    if (StationMerger.isAkashvaniStation(found) &&
+                                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                                    ) {
+                                        playStation(found)
+                                    }
                                 }
                             }
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
-                            playbackTimeoutJob?.cancel()
-                            _isPlaying.value = false
-                            handlePlaybackFailure(
-                                reason = error.localizedMessage ?: "Stream error (${error.errorCodeName})",
-                                isUnsupportedFormat = error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-                                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
-                            )
+                            val now = System.currentTimeMillis()
+                            if (now - lastHandledRawErrorAt < 400L) return
+                            lastHandledRawErrorAt = now
+                            handleExoPlaybackException(error)
                         }
                     })
 
-                    // Synchronize state with current item if playing
-                    val currentlyPlaying = controller.isPlaying
-                    _isPlaying.value = currentlyPlaying
-                    _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
-                    controller.currentMediaItem?.let { mediaItem ->
-                        val id = mediaItem.mediaId.toIntOrNull() ?: -1
-                        val matched = repository.getStationById(id)
-                        if (matched != null) {
-                            _currentStation.value = matched
+                    // Reconnect ONLY to a genuinely active Media3 playback session.
+                    // Never restore a stale paused or idle station on a fresh app launch.
+                    val isIdleOrEnded = controller.playbackState == Player.STATE_IDLE ||
+                        controller.playbackState == Player.STATE_ENDED
+                    val isBuffering = controller.playbackState == Player.STATE_BUFFERING
+                    val isExplicitlyStopped = playbackState.value == WavePlaybackState.EXPLICITLY_STOPPED
+                    val shouldReconnect = PlaybackRecoveryPolicy.shouldReconnectActiveMediaSession(
+                        hasMediaItem = controller.currentMediaItem != null,
+                        isPlaying = controller.isPlaying,
+                        playWhenReady = controller.playWhenReady,
+                        isBuffering = isBuffering,
+                        isIdleOrEnded = isIdleOrEnded,
+                        isExplicitlyStopped = isExplicitlyStopped
+                    )
+
+                    if (shouldReconnect) {
+                        val currentlyPlaying = controller.isPlaying
+                        _isPlaying.value = currentlyPlaying
+                        _isLoading.value = isBuffering
+                        controller.currentMediaItem?.let { mediaItem ->
+                            val id = mediaItem.mediaId.toIntOrNull() ?: -1
+                            val matched = repository.getStationById(id)
+                            if (matched != null) {
+                                _currentStation.value = matched
+                            }
                         }
+                        if (currentlyPlaying) {
+                            _hasCurrentStationStartedPlaying.value = true
+                            WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PLAYING)
+                        }
+                    } else if (_currentStation.value == null) {
+                        _isPlaying.value = false
+                        _isLoading.value = false
+                        _hasCurrentStationStartedPlaying.value = false
+                        _playbackErrorMessage.value = null
+                        if (controller.currentMediaItem != null) {
+                            // Clear any stale paused/idle media item so no stale notification lingers
+                            controller.stop()
+                            controller.clearMediaItems()
+                        }
+                        WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.IDLE)
                     }
                 }
             } catch (e: Exception) {
@@ -867,118 +1434,404 @@ class MainViewModel(
         }, ContextCompat.getMainExecutor(context))
     }
 
+    private fun handleExoPlaybackException(error: PlaybackException) {
+        playbackTimeoutJob?.cancel()
+        playbackVerificationJob?.cancel()
+        _isPlaying.value = false
+        val detailReason = formatPlaybackException(error)
+        val isUnsupported = error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+        handlePlaybackFailure(
+            reason = detailReason,
+            errorCode = error.errorCode,
+            errorCodeName = error.errorCodeName,
+            isUnsupportedFormat = isUnsupported,
+            expectedGeneration = activeAttemptGeneration
+        )
+    }
+
+    /**
+     * Verifies at least 60 seconds of genuine continuous audio playback before promoting a station
+     * to VERIFIED_WORKING. Never marks a stream verified on HTTP 200 or initial connect alone.
+     */
+    private fun startSixtySecondPlaybackVerification(stationId: Int, streamUrl: String) {
+        playbackVerificationJob?.cancel()
+        playbackVerificationJob = viewModelScope.launch {
+            var verifiedSec = 0
+            while (isActive && verifiedSec < LIVE_VERIFY_REQUIRED_SECONDS) {
+                delay(1_000L)
+                val ctrl = mediaController
+                val current = _currentStation.value
+                if (current == null || current.id != stationId || ctrl == null) return@launch
+                if (ctrl.isPlaying && ctrl.playbackState == Player.STATE_READY) {
+                    verifiedSec++
+                }
+            }
+            val active = repository.getStationById(stationId) ?: return@launch
+            val isAir = StationMerger.isAkashvaniStation(active)
+            val promoted = !isAir && streamUrl.isNotBlank() && !streamUrl.equals(active.url, ignoreCase = true)
+            val reorderedAlts = if (promoted) {
+                activeCandidateUrls.filterNot { it.equals(streamUrl, ignoreCase = true) }
+            } else {
+                null
+            }
+            repository.updateStationStatus(
+                stationId = active.id,
+                status = StreamStatus.VERIFIED_WORKING,
+                note = if (promoted) {
+                    "Verified ${LIVE_VERIFY_REQUIRED_SECONDS}s live audio via alternate stream"
+                } else {
+                    "Verified ${LIVE_VERIFY_REQUIRED_SECONDS}s continuous live audio playback"
+                },
+                verifiedAt = System.currentTimeMillis(),
+                promotedUrl = if (promoted) streamUrl else null,
+                updatedAlternates = reorderedAlts,
+                repaired = promoted
+            )
+            repository.getStationById(active.id)?.let { updated ->
+                if (_currentStation.value?.id == updated.id) {
+                    _currentStation.value = updated
+                }
+            }
+        }
+    }
+
+    private fun formatPlaybackException(error: PlaybackException): String {
+        val cause = error.cause
+        if (cause is HttpDataSource.InvalidResponseCodeException) {
+            return "HTTP ${cause.responseCode} ${cause.responseMessage.orEmpty()} (${error.errorCodeName})".trim()
+        }
+        if (cause is HttpDataSource.InvalidContentTypeException) {
+            return "Invalid content-type: ${cause.contentType} (${error.errorCodeName})"
+        }
+        val msg = error.localizedMessage?.take(100)
+        return if (!msg.isNullOrBlank()) "$msg (${error.errorCodeName})" else error.errorCodeName
+    }
+
     fun syncPlaybackState() {
+        // Only trigger throttled Firebase profile refresh on warm foreground resumes (never on cold startup)
+        if (deferredInitStarted) {
+            authService.refreshCurrentUserProfile(force = false)
+        }
         if (_playbackMode.value == PlaybackMode.WEB) {
             _isPlaying.value = WebPlaybackManager.currentMetadata.value.isPlaying
             return
         }
+        // Reconnect immediately if background PlaybackService is alive and controller is not yet bound
+        if (mediaController == null && WavePlaybackCoordinator.diagnostics.value.serviceAlive) {
+            setupMediaController()
+        }
         mediaController?.let { controller ->
             val playing = controller.isPlaying
+            val isBuffering = controller.playbackState == Player.STATE_BUFFERING
+            val isIdleOrEnded = controller.playbackState == Player.STATE_IDLE ||
+                controller.playbackState == Player.STATE_ENDED
+            val shouldReconnect = PlaybackRecoveryPolicy.shouldReconnectActiveMediaSession(
+                hasMediaItem = controller.currentMediaItem != null,
+                isPlaying = playing,
+                playWhenReady = controller.playWhenReady,
+                isBuffering = isBuffering,
+                isIdleOrEnded = isIdleOrEnded,
+                isExplicitlyStopped = playbackState.value == WavePlaybackState.EXPLICITLY_STOPPED
+            )
+
             _isPlaying.value = playing
-            _isLoading.value = controller.playbackState == Player.STATE_BUFFERING
-            controller.currentMediaItem?.let { item ->
-                val id = item.mediaId.toIntOrNull() ?: -1
-                val matched = repository.getStationById(id)
-                if (matched != null && _currentStation.value?.id != matched.id) {
-                    _currentStation.value = matched
+            if (playing) {
+                _hasCurrentStationStartedPlaying.value = true
+            }
+            _isLoading.value = isBuffering
+
+            if (shouldReconnect || _currentStation.value != null) {
+                controller.currentMediaItem?.let { item ->
+                    val id = item.mediaId.toIntOrNull() ?: -1
+                    val matched = repository.getStationById(id)
+                    if (matched != null && _currentStation.value?.id != matched.id) {
+                        _currentStation.value = matched
+                    }
                 }
             }
         }
     }
 
     /**
-     * Intelligent playback recovery:
-     * 1. Tries remaining alternative URLs for the station (bounded).
-     * 2. For dynamic AIR stations, immediately refreshes Akashvani GitHub JSON once and retries with the latest URL.
-     * 3. Never enters infinite retry loops; marks station temporarily unavailable while preserving it.
+     * Centralized, bounded playback recovery powered by [PlaybackRecoveryPolicy]:
+     * 1. Guards against stale callbacks from previously switched stations via [expectedGeneration].
+     * 2. Records exact HTTP/ExoPlayer failure reason in diagnostics.
+     * 3. Checks network connectivity first -> transitions cleanly to NETWORK_UNAVAILABLE when offline.
+     * 4. For AIR stations: force-refreshes live GitHub JSON FIRST.
+     * 5. For stations with alternate streams: falls back cleanly with bounded backoff.
+     * 6. For transient IO/timeouts: retries with exponential backoff (never infinite loops).
+     * 7. When exhausted: preserves active station & persistent MediaSession notification so user
+     *    can immediately Retry, Skip Next, or Skip Previous without losing notification controls.
      */
-    private fun handlePlaybackFailure(reason: String, isUnsupportedFormat: Boolean = false) {
+    private fun handlePlaybackFailure(
+        reason: String,
+        errorCode: Int = 0,
+        errorCodeName: String = "",
+        isUnsupportedFormat: Boolean = false,
+        expectedGeneration: Long = activeAttemptGeneration
+    ) {
+        if (expectedGeneration != activeAttemptGeneration) {
+            Log.d("MainViewModel", "Ignoring stale playback error from generation $expectedGeneration")
+            return
+        }
         val station = _currentStation.value ?: run {
             _isLoading.value = false
             return
         }
 
-        // Step A: Try next alternative URL if available and within bounded retry limit
-        if (activeAttemptStationId == station.id &&
-            activeCandidateIndex + 1 < activeCandidateUrls.size &&
-            recoveryRetryCount < MAX_RECOVERY_RETRIES
-        ) {
-            activeCandidateIndex++
-            recoveryRetryCount++
-            val nextUrl = activeCandidateUrls[activeCandidateIndex]
-            Log.i("MainViewModel", "Switching ${station.name} to alternate stream #${activeCandidateIndex + 1}")
-            _playbackErrorMessage.value = "Primary stream failed, switching to alternate source..."
-            _isLoading.value = true
-            startStreamUrl(station, nextUrl)
-            return
-        }
+        val failedUrl = activeAttemptUrl.ifBlank { station.url }
+        repository.recordPlaybackFailureDiagnostic(station.name, failedUrl, reason)
 
-        // Step B: For dynamic AIR stations, force-refresh Akashvani upstream JSON once & retry
-        if (station.isDynamicAir && !airRefreshedForAttempt && recoveryRetryCount < MAX_RECOVERY_RETRIES) {
-            airRefreshedForAttempt = true
-            recoveryRetryCount++
-            _isLoading.value = true
-            _playbackErrorMessage.value = "Refreshing live All India Radio stream URL..."
-            playbackJob?.cancel()
-            playbackJob = viewModelScope.launch {
-                repository.syncAkashvani(force = true)
-                val refreshed = repository.getStationById(station.id)
-                if (refreshed != null) {
+        val prefs = playbackPreferences.value
+        val online = isNetworkConnected()
+        val failureKind = PlaybackRecoveryPolicy.classifyError(
+            isNetworkConnected = online,
+            errorCodeName = errorCodeName,
+            rawReason = reason,
+            isUnsupportedFormat = isUnsupportedFormat
+        )
+        val decision = PlaybackRecoveryPolicy.decide(
+            PlaybackRecoveryPolicy.RecoveryInput(
+                stationName = station.name,
+                isAirStation = StationMerger.isAkashvaniStation(station),
+                airAlreadyRefreshed = airRefreshedForAttempt,
+                candidateUrls = if (activeAttemptStationId == station.id) activeCandidateUrls else station.allCandidateUrls(),
+                currentCandidateIndex = activeCandidateIndex,
+                recoveryAttemptsSoFar = recoveryRetryCount,
+                isNetworkConnected = online,
+                failureKind = failureKind,
+                rawReason = reason,
+                autoReconnectEnabled = prefs.autoReconnectEnabled,
+                autoSkipEnabled = prefs.autoSkipFailedStation
+            )
+        )
+
+        when (decision) {
+            is PlaybackRecoveryPolicy.RecoveryDecision.RefreshAkashvaniAndRetry -> {
+                airRefreshedForAttempt = true
+                recoveryRetryCount++
+                _isLoading.value = true
+                val msg = "Refreshing live Akashvani stream..."
+                _playbackErrorMessage.value = msg
+                WavePlaybackCoordinator.setPlaybackState(
+                    WavePlaybackState.RECONNECTING,
+                    errorReason = reason,
+                    errorCode = errorCode,
+                    retryAttempt = recoveryRetryCount
+                )
+                syncStatusToPlaybackService(WavePlaybackState.RECONNECTING, station, msg)
+                playbackJob?.cancel()
+                playbackJob = viewModelScope.launch {
+                    if (decision.backoffMs > 0) delay(decision.backoffMs)
+                    if (expectedGeneration != activeAttemptGeneration) return@launch
+                    val refreshed = repository.ensureFreshAkashvaniForPlayback(station, forceRefresh = true)
+                    if (expectedGeneration != activeAttemptGeneration) return@launch
                     _currentStation.value = refreshed
-                    val newCandidates = refreshed.allCandidateUrls()
-                        .filterNot { candidate -> activeCandidateUrls.any { it.equals(candidate, ignoreCase = true) } }
-                    if (newCandidates.isNotEmpty()) {
-                        activeCandidateUrls = activeCandidateUrls + newCandidates
-                        activeCandidateIndex = activeCandidateUrls.indexOf(newCandidates.first())
-                        startStreamUrl(refreshed, newCandidates.first())
-                        return@launch
+                    val freshUrl = refreshed.url.trim()
+                    activeCandidateUrls = refreshed.allCandidateUrls()
+                    activeCandidateIndex = 0
+                    if (freshUrl.isNotBlank()) {
+                        startStreamUrlSuspend(refreshed, freshUrl, expectedGeneration)
+                    } else {
+                        finalizePlaybackFailure(
+                            station = refreshed,
+                            finalState = WavePlaybackState.STATION_UNAVAILABLE,
+                            reason = reason,
+                            userMessage = "${refreshed.name} temporarily unavailable",
+                            errorCode = errorCode,
+                            isUnsupportedFormat = isUnsupportedFormat,
+                            shouldAutoSkipNext = prefs.autoSkipFailedStation
+                        )
                     }
                 }
-                finalizePlaybackFailure(station, reason, isUnsupportedFormat)
             }
-            return
+            is PlaybackRecoveryPolicy.RecoveryDecision.SwitchToAlternateUrl -> {
+                activeCandidateIndex = decision.nextCandidateIndex
+                recoveryRetryCount++
+                _isLoading.value = true
+                val msg = "Switching to alternate stream (${recoveryRetryCount}/${PlaybackRecoveryPolicy.MAX_RECOVERY_ATTEMPTS})..."
+                _playbackErrorMessage.value = msg
+                WavePlaybackCoordinator.setPlaybackState(
+                    WavePlaybackState.RECONNECTING,
+                    errorReason = reason,
+                    errorCode = errorCode,
+                    retryAttempt = recoveryRetryCount
+                )
+                syncStatusToPlaybackService(WavePlaybackState.RECONNECTING, station, msg)
+                playbackJob?.cancel()
+                playbackJob = viewModelScope.launch {
+                    if (decision.backoffMs > 0) delay(decision.backoffMs)
+                    if (expectedGeneration != activeAttemptGeneration) return@launch
+                    startStreamUrlSuspend(station, decision.url, expectedGeneration)
+                }
+            }
+            is PlaybackRecoveryPolicy.RecoveryDecision.RetrySameUrlWithBackoff -> {
+                recoveryRetryCount++
+                _isLoading.value = true
+                val msg = "Reconnecting (${recoveryRetryCount}/${PlaybackRecoveryPolicy.MAX_RECOVERY_ATTEMPTS})..."
+                _playbackErrorMessage.value = msg
+                WavePlaybackCoordinator.setPlaybackState(
+                    WavePlaybackState.RECONNECTING,
+                    errorReason = reason,
+                    errorCode = errorCode,
+                    retryAttempt = recoveryRetryCount
+                )
+                syncStatusToPlaybackService(WavePlaybackState.RECONNECTING, station, msg)
+                playbackJob?.cancel()
+                playbackJob = viewModelScope.launch {
+                    delay(decision.backoffMs)
+                    if (expectedGeneration != activeAttemptGeneration) return@launch
+                    startStreamUrlSuspend(station, activeAttemptUrl.ifBlank { station.url }, expectedGeneration)
+                }
+            }
+            is PlaybackRecoveryPolicy.RecoveryDecision.Exhausted -> {
+                finalizePlaybackFailure(
+                    station = station,
+                    finalState = decision.finalState,
+                    reason = reason,
+                    userMessage = decision.userFacingMessage,
+                    errorCode = errorCode,
+                    isUnsupportedFormat = isUnsupportedFormat,
+                    shouldAutoSkipNext = decision.shouldAutoSkipNext
+                )
+            }
         }
-
-        // Step C: All available URLs exhausted -> mark temporarily unavailable & keep station for future recovery
-        finalizePlaybackFailure(station, reason, isUnsupportedFormat)
     }
 
-    private fun finalizePlaybackFailure(station: Station, reason: String, isUnsupportedFormat: Boolean) {
+    private fun finalizePlaybackFailure(
+        station: Station,
+        finalState: WavePlaybackState,
+        reason: String,
+        userMessage: String,
+        errorCode: Int = 0,
+        isUnsupportedFormat: Boolean = false,
+        shouldAutoSkipNext: Boolean = false
+    ) {
         _isPlaying.value = false
         _isLoading.value = false
-        val finalStatus = if (isUnsupportedFormat) StreamStatus.UNSUPPORTED else StreamStatus.TEMPORARILY_UNAVAILABLE
-        repository.updateStationStatus(
-            stationId = station.id,
-            status = finalStatus,
-            note = reason.take(100)
-        )
-        repository.getStationById(station.id)?.let { _currentStation.value = it }
-        _playbackErrorMessage.value = if (isUnsupportedFormat) {
-            "${station.name} uses an unsupported audio format."
-        } else {
-            "${station.name} is temporarily unavailable. Saved for future recovery."
+        if (finalState == WavePlaybackState.NETWORK_UNAVAILABLE) {
+            networkLostDuringPlayback = true
         }
+        val finalStatus = when {
+            isUnsupportedFormat -> StreamStatus.UNSUPPORTED
+            finalState == WavePlaybackState.NETWORK_UNAVAILABLE -> station.status
+            else -> StreamStatus.TEMPORARILY_UNAVAILABLE
+        }
+        if (finalState != WavePlaybackState.NETWORK_UNAVAILABLE) {
+            repository.updateStationStatus(
+                stationId = station.id,
+                status = finalStatus,
+                note = reason.take(120)
+            )
+            repository.getStationById(station.id)?.let { _currentStation.value = it }
+        }
+        _playbackErrorMessage.value = userMessage
+        WavePlaybackCoordinator.setPlaybackState(
+            state = finalState,
+            errorReason = reason,
+            errorCode = errorCode,
+            retryAttempt = recoveryRetryCount
+        )
+        // Push recoverable failure status to PlaybackService so notification stays alive & honest
+        syncStatusToPlaybackService(
+            state = finalState,
+            station = _currentStation.value ?: station,
+            errorText = userMessage
+        )
+        if (shouldAutoSkipNext) {
+            viewModelScope.launch {
+                delay(1_800L)
+                if (_currentStation.value?.id == station.id && playbackState.value == finalState) {
+                    nextStation()
+                }
+            }
+        }
+    }
+
+    fun retryCurrentStation() {
+        val station = _currentStation.value ?: return
+        playStation(station)
+    }
+
+    fun stopPlaybackExplicitly() {
+        activeAttemptGeneration = WavePlaybackCoordinator.nextSwitchGeneration()
+        playbackJob?.cancel()
+        playbackTimeoutJob?.cancel()
+        playbackVerificationJob?.cancel()
+        networkLostDuringPlayback = false
+        _isPlaying.value = false
+        _hasCurrentStationStartedPlaying.value = false
+        _isLoading.value = false
+        _playbackErrorMessage.value = null
+        WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.EXPLICITLY_STOPPED)
+        try {
+            val stopIntent = Intent(context, PlaybackService::class.java).apply {
+                action = PlaybackService.ACTION_STOP_RADIO
+            }
+            context.startService(stopIntent)
+        } catch (_: Exception) {
+            mediaController?.stop()
+        }
+    }
+
+    /**
+     * Explicitly stops playback and clears the selected station so the mobile home banner
+     * transitions cleanly back to the time-based Welcome Banner.
+     */
+    fun clearCurrentStation() {
+        stopPlaybackExplicitly()
+        _currentStation.value = null
+        _hasCurrentStationStartedPlaying.value = false
+        WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.IDLE)
     }
 
     fun playStation(station: Station) {
+        // Ensure Media3 controller is bound on demand if user taps Play before deferred Home init finishes
+        setupMediaController()
+        val generation = WavePlaybackCoordinator.nextSwitchGeneration()
+        activeAttemptGeneration = generation
         playbackJob?.cancel()
         playbackTimeoutJob?.cancel()
+        playbackVerificationJob?.cancel()
         _playbackErrorMessage.value = null
         _playbackMode.value = PlaybackMode.NATIVE
         WebPlaybackManager.stopWebPlayback(context)
 
         val latestStation = repository.getStationById(station.id) ?: station
+        val isSwitching = _currentStation.value != null && _currentStation.value?.id != latestStation.id
         _currentStation.value = latestStation
+        _hasCurrentStationStartedPlaying.value = false
         _playbackSessionSeconds.value = 0L
         sharedPreferences.edit().putInt("last_played_station_id", latestStation.id).apply()
         incrementLiveSessionsCount()
         _isLoading.value = true
+        _isPlaying.value = false
 
         activeAttemptStationId = latestStation.id
+        activeAttemptUrl = latestStation.url
         activeCandidateUrls = latestStation.allCandidateUrls()
         activeCandidateIndex = 0
         airRefreshedForAttempt = false
         recoveryRetryCount = 0
+
+        val initialState = if (isSwitching) WavePlaybackState.SWITCHING_STATION else WavePlaybackState.CONNECTING
+        WavePlaybackCoordinator.updateActiveStationInfo(
+            latestStation.id, latestStation.name, latestStation.category, latestStation.url
+        )
+        WavePlaybackCoordinator.setPlaybackState(initialState, retryAttempt = 0)
+        syncStatusToPlaybackService(initialState, latestStation)
+
+        if (!isNetworkConnected()) {
+            finalizePlaybackFailure(
+                station = latestStation,
+                finalState = WavePlaybackState.NETWORK_UNAVAILABLE,
+                reason = "No active internet connection",
+                userMessage = "Network unavailable — check your internet connection"
+            )
+            return
+        }
 
         repository.updateStationStatus(
             stationId = latestStation.id,
@@ -1001,81 +1854,115 @@ class MainViewModel(
 
         playbackJob = viewModelScope.launch {
             var target = latestStation
-            // Step 2 of intelligent recovery: if dynamic AIR station & cache is stale, refresh before playback
-            if (target.isDynamicAir && repository.isAkashvaniStale()) {
-                airRefreshedForAttempt = true
-                repository.syncAkashvani(force = true)
-                target = repository.getStationById(target.id) ?: target
+            // Always fetch latest upstream Akashvani data before playing ANY AIR station (60s shared cache)
+            if (StationMerger.isAkashvaniStation(target)) {
+                target = repository.ensureFreshAkashvaniForPlayback(target, forceRefresh = false)
+                if (generation != activeAttemptGeneration) return@launch
                 _currentStation.value = target
                 activeCandidateUrls = target.allCandidateUrls()
                 activeCandidateIndex = 0
+                WavePlaybackCoordinator.updateActiveStationInfo(
+                    target.id, target.name, target.category, target.url
+                )
             }
 
-            val firstUrl = activeCandidateUrls.firstOrNull() ?: target.url
-            startStreamUrl(target, firstUrl)
+            if (generation != activeAttemptGeneration) return@launch
+            WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.CONNECTING, retryAttempt = recoveryRetryCount)
+            syncStatusToPlaybackService(WavePlaybackState.CONNECTING, target)
+
+            val firstUrl = target.url.trim().ifBlank { activeCandidateUrls.firstOrNull().orEmpty() }
+            if (firstUrl.isBlank()) {
+                finalizePlaybackFailure(
+                    station = target,
+                    finalState = WavePlaybackState.STATION_UNAVAILABLE,
+                    reason = "No stream URL available",
+                    userMessage = "${target.name} has no playable stream URL"
+                )
+                return@launch
+            }
+            startStreamUrlSuspend(target, firstUrl, generation)
         }
     }
 
-    private fun startStreamUrl(station: Station, rawUrl: String) {
-        playbackJob?.cancel()
+    private suspend fun startStreamUrlSuspend(
+        station: Station,
+        rawUrl: String,
+        expectedGeneration: Long = activeAttemptGeneration
+    ) {
+        if (expectedGeneration != activeAttemptGeneration) return
         playbackTimeoutJob?.cancel()
+        activeAttemptUrl = rawUrl
 
-        playbackJob = viewModelScope.launch {
-            var attempts = 0
-            while (mediaController == null && attempts < 30) {
-                delay(100)
-                attempts++
+        var attempts = 0
+        while (mediaController == null && attempts < 30) {
+            delay(100)
+            attempts++
+        }
+        if (expectedGeneration != activeAttemptGeneration) return
+
+        val controller = mediaController ?: run {
+            _isLoading.value = false
+            val err = "Audio engine unavailable. Please try again."
+            repository.recordPlaybackFailureDiagnostic(station.name, rawUrl, err)
+            finalizePlaybackFailure(
+                station = station,
+                finalState = WavePlaybackState.PLAYBACK_FAILED,
+                reason = err,
+                userMessage = err
+            )
+            return
+        }
+
+        // Resolve .pls / .m3u playlists transparently before handing to ExoPlayer (leaves .m3u8 HLS intact)
+        val playableUrl = try {
+            repository.resolvePlayableUrl(rawUrl)
+        } catch (_: Exception) {
+            rawUrl
+        }
+        if (expectedGeneration != activeAttemptGeneration) return
+        activeAttemptUrl = playableUrl
+        WavePlaybackCoordinator.updateActiveStationInfo(
+            station.id, station.name, station.category, playableUrl
+        )
+
+        val defaultLogoUri = android.net.Uri.parse("android.resource://${context.packageName}/${R.drawable.ic_notification_app_logo}")
+        val sourceList = filteredStations.value.ifEmpty { stations.value }
+        val currentIdx = sourceList.indexOfFirst { it.id == station.id }
+
+        // Compact window of nearby stations (max 21 items) avoids Binder TransactionTooLargeException
+        if (currentIdx >= 0 && sourceList.isNotEmpty()) {
+            val windowRadius = 10
+            val startIdx = (currentIdx - windowRadius).coerceAtLeast(0)
+            val endIdx = (currentIdx + windowRadius).coerceAtMost(sourceList.lastIndex)
+            val windowStations = sourceList.subList(startIdx, endIdx + 1)
+            val mediaItems = windowStations.map { s ->
+                val effectiveUrl = if (s.id == station.id) playableUrl else s.url
+                buildMediaItem(s, effectiveUrl, defaultLogoUri)
             }
+            val targetIndexInWindow = currentIdx - startIdx
+            controller.setMediaItems(mediaItems, targetIndexInWindow, 0L)
+        } else {
+            controller.setMediaItem(buildMediaItem(station, playableUrl, defaultLogoUri))
+        }
 
-            val controller = mediaController ?: run {
-                _isLoading.value = false
-                _playbackErrorMessage.value = "Audio engine unavailable. Please try again."
-                return@launch
-            }
+        controller.prepare()
+        controller.play()
 
-            // Resolve .pls / .m3u playlists transparently before handing to ExoPlayer
-            val playableUrl = try {
-                repository.resolvePlayableUrl(rawUrl)
-            } catch (_: Exception) {
-                rawUrl
-            }
-
-            val defaultLogoUri = android.net.Uri.parse("android.resource://${context.packageName}/${R.drawable.ic_notification_app_logo}")
-            val sourceList = filteredStations.value.ifEmpty { stations.value }
-            val currentIdx = sourceList.indexOfFirst { it.id == station.id }
-
-            // Use a compact window of nearby stations (max 21 items) to prevent Binder TransactionTooLargeException
-            // on large 1,600+ station databases while keeping lock-screen Next/Prev controls smooth.
-            if (currentIdx >= 0 && sourceList.isNotEmpty()) {
-                val windowRadius = 10
-                val startIdx = (currentIdx - windowRadius).coerceAtLeast(0)
-                val endIdx = (currentIdx + windowRadius).coerceAtMost(sourceList.lastIndex)
-                val windowStations = sourceList.subList(startIdx, endIdx + 1)
-                val mediaItems = windowStations.map { s ->
-                    val effectiveUrl = if (s.id == station.id) playableUrl else s.url
-                    buildMediaItem(s, effectiveUrl, defaultLogoUri)
-                }
-                val targetIndexInWindow = currentIdx - startIdx
-                controller.setMediaItems(mediaItems, targetIndexInWindow, 0L)
-            } else {
-                controller.setMediaItem(buildMediaItem(station, playableUrl, defaultLogoUri))
-            }
-
-            controller.prepare()
-            controller.play()
-            _isPlaying.value = controller.isPlaying || controller.playWhenReady
-
-            // Bounded playback timeout guard (15s) to detect stalled streams and trigger recovery
-            playbackTimeoutJob = viewModelScope.launch {
-                delay(PLAYBACK_TIMEOUT_MS)
-                val ctrl = mediaController
-                if (_currentStation.value?.id == station.id &&
-                    ctrl != null &&
-                    !ctrl.isPlaying &&
-                    ctrl.playbackState != Player.STATE_READY
-                ) {
-                    handlePlaybackFailure("Connection timeout (15s)")
-                }
+        // Bounded playback timeout guard (15s) to detect stalled streams and trigger recovery
+        playbackTimeoutJob = viewModelScope.launch {
+            delay(PLAYBACK_TIMEOUT_MS)
+            if (expectedGeneration != activeAttemptGeneration) return@launch
+            val ctrl = mediaController
+            if (_currentStation.value?.id == station.id &&
+                ctrl != null &&
+                !ctrl.isPlaying &&
+                ctrl.playbackState != Player.STATE_READY
+            ) {
+                handlePlaybackFailure(
+                    reason = "Connection timeout (15s without audio ready)",
+                    errorCodeName = "IO_NETWORK_CONNECTION_TIMEOUT",
+                    expectedGeneration = expectedGeneration
+                )
             }
         }
     }
@@ -1101,16 +1988,29 @@ class MainViewModel(
             .setArtworkUri(stationLogoUri)
             .build()
 
-        return MediaItem.Builder()
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
+            station.formatHint.equals("HLS", ignoreCase = true)
+
+        val builder = MediaItem.Builder()
             .setMediaId(station.id.toString())
             .setUri(streamUrl)
             .setMediaMetadata(meta)
-            .build()
+
+        if (isHls) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            builder.setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setMaxPlaybackSpeed(1.02f)
+                    .build()
+            )
+        }
+
+        return builder.build()
     }
 
     private companion object {
-        const val MAX_RECOVERY_RETRIES = 4
-        const val PLAYBACK_TIMEOUT_MS = 15_000L
+        const val PLAYBACK_TIMEOUT_MS = PlaybackRecoveryPolicy.PLAYBACK_CONNECT_TIMEOUT_MS
+        const val LIVE_VERIFY_REQUIRED_SECONDS = 60
     }
 
     fun togglePlayPause() {
@@ -1127,17 +2027,23 @@ class MainViewModel(
             _currentStation.value = stations.value.first()
         }
 
+        if (playbackState.value.isRecoverableFailure) {
+            retryCurrentStation()
+            return
+        }
+
         mediaController?.let { controller ->
             if (controller.isPlaying) {
                 controller.pause()
-                _isPlaying.value = controller.isPlaying
+                _isPlaying.value = false
+                WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PAUSED)
+                syncStatusToPlaybackService(WavePlaybackState.PAUSED, _currentStation.value)
             } else {
                 val curr = _currentStation.value
                 if (curr != null) {
                     playStation(curr)
                 } else {
                     controller.play()
-                    _isPlaying.value = controller.isPlaying || controller.playWhenReady
                 }
             }
         } ?: run {
@@ -1214,17 +2120,26 @@ class MainViewModel(
 
     fun setSleepTimer(minutes: Int) {
         sleepTimerJob?.cancel()
-        _sleepTimerRemaining.value = minutes
-        if (minutes > 0) {
+        val safeMinutes = minutes.coerceIn(0, 480)
+        val totalSeconds = safeMinutes * 60
+        _sleepTimerRemaining.value = safeMinutes
+        _sleepTimerRemainingSeconds.value = totalSeconds
+        if (totalSeconds > 0) {
             sleepTimerJob = viewModelScope.launch {
-                var remaining = minutes
-                while (remaining > 0 && _sleepTimerRemaining.value > 0) {
-                    delay(60000)
-                    remaining--
-                    _sleepTimerRemaining.value = remaining
+                var remainingSec = totalSeconds
+                while (remainingSec > 0 && _sleepTimerRemainingSeconds.value > 0) {
+                    delay(1000L)
+                    remainingSec--
+                    _sleepTimerRemainingSeconds.value = remainingSec
+                    _sleepTimerRemaining.value = if (remainingSec == 0) 0 else ((remainingSec + 59) / 60)
                 }
-                if (_sleepTimerRemaining.value == 0 && _isPlaying.value) {
-                    togglePlayPause()
+                if (_sleepTimerRemainingSeconds.value == 0) {
+                    // Automatically stop/pause radio playback cleanly when sleep timer expires
+                    mediaController?.pause()
+                    _isPlaying.value = false
+                    _isLoading.value = false
+                    WebPlaybackManager.stopWebPlayback(context)
+                    WavePlaybackCoordinator.setPlaybackState(WavePlaybackState.PAUSED)
                 }
             }
         }
@@ -1262,9 +2177,112 @@ class MainViewModel(
         sharedPreferences.edit().putString("accent_color_id", id).apply()
     }
 
-    fun setAutoPlayOnLaunch(enabled: Boolean) {
-        _autoPlayOnLaunch.value = enabled
-        sharedPreferences.edit().putBoolean("auto_play_on_launch", enabled).apply()
+    fun setThemeMode(mode: com.example.ui.mobile.AppThemeMode) {
+        _themeMode.value = mode
+        sharedPreferences.edit().putString("app_theme_mode", mode.name).apply()
+    }
+
+    fun setShowMobileNavLabels(show: Boolean) {
+        _showMobileNavLabels.value = show
+        sharedPreferences.edit().putBoolean("mobile_show_nav_labels", show).apply()
+    }
+
+    fun setMobileStationsLayoutMode(mode: com.example.ui.mobile.MobileStationsLayoutMode) {
+        _mobileStationsLayoutMode.value = mode
+        sharedPreferences.edit().putString("mobile_stations_layout_mode", mode.wireValue).apply()
+    }
+
+    fun toggleMobileStationsLayoutMode() {
+        setMobileStationsLayoutMode(_mobileStationsLayoutMode.value.toggled())
+    }
+
+    fun setAudioQuality(quality: String) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(audioQuality = quality) }
+    }
+
+    fun setBackgroundPlayback(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(backgroundPlaybackEnabled = enabled) }
+    }
+
+    fun setAutoReconnect(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(autoReconnectEnabled = enabled) }
+    }
+
+    fun setAutoSkipFailedStation(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(autoSkipFailedStation = enabled) }
+    }
+
+    fun setAudioFocusEnabled(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(audioFocusEnabled = enabled) }
+    }
+
+    fun setBluetoothControlsEnabled(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(bluetoothControlsEnabled = enabled) }
+    }
+
+    fun setShowNotificationArtwork(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(showNotificationArtwork = enabled) }
+    }
+
+    fun setShowFavoriteInNotification(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(showFavoriteInNotification = enabled) }
+    }
+
+    fun setLockScreenControlsEnabled(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(lockScreenControlsEnabled = enabled) }
+    }
+
+    fun setPersistentSessionOnFailure(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(persistentSessionOnFailure = enabled) }
+    }
+
+    fun setCompactStationCards(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(compactStationCards = enabled) }
+    }
+
+    val performanceProfileMode: StateFlow<PerformanceProfileMode> = AdaptivePerformanceCoordinator.profileMode
+
+    fun setPerformanceProfileMode(mode: PerformanceProfileMode) {
+        AdaptivePerformanceCoordinator.setProfileMode(context, mode)
+    }
+
+    fun getAdaptivePerformanceSnapshot(): AdaptivePerformanceSnapshot {
+        return AdaptivePerformanceCoordinator.resolveAdaptiveSnapshot(
+            context = context,
+            userReduceMotion = playbackPreferences.value.reduceAnimations
+        )
+    }
+
+    fun setReduceAnimations(enabled: Boolean) {
+        WavePlaybackCoordinator.updatePreferences(context) { it.copy(reduceAnimations = enabled) }
+    }
+
+    fun clearTemporaryCache(): Long {
+        var clearedBytes = 0L
+        try {
+            logoManager.clearImageCache()
+            val cacheDir = context.cacheDir
+            cacheDir?.listFiles()?.forEach { file ->
+                if (file.name != "image_cache") {
+                    clearedBytes += if (file.isDirectory) {
+                        file.walkTopDown().sumOf { it.length() }
+                    } else {
+                        file.length()
+                    }
+                    file.deleteRecursively()
+                }
+            }
+            clearRecentSearches()
+        } catch (_: Exception) {}
+        return clearedBytes
+    }
+
+    fun estimateCacheSizeBytes(): Long {
+        return try {
+            context.cacheDir?.walkTopDown()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     fun setAppLanguage(lang: String) {
@@ -1278,7 +2296,8 @@ class MainViewModel(
         setAppLanguage("English")
         setWebsiteOpenMode(WebsiteOpenMode.CHROME)
         setAccentColor("orange")
-        setAutoPlayOnLaunch(false)
+        setShowMobileNavLabels(false)
+        WavePlaybackCoordinator.updatePreferences(context) { WavePlaybackPreferences() }
     }
 
     fun setFontSizeOption(option: String) {
@@ -1407,24 +2426,34 @@ class MainViewModel(
 
     override fun onCleared() {
         try {
-            if (healthScanner.state.value.isRunning) {
+            WavePlaybackCoordinator.transportDelegate = null
+            WavePlaybackCoordinator.onRawPlayerError = null
+            if (healthScannerDelegate.isInitialized() && healthScanner.state.value.isRunning) {
                 healthScanner.pauseScan()
             }
+            if (logoManagerDelegate.isInitialized()) {
+                logoManager.cleanup()
+            }
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
             playbackJob?.cancel()
             playbackTimeoutJob?.cancel()
+            playbackVerificationJob?.cancel()
             networkCallback?.let { cb ->
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 cm?.unregisterNetworkCallback(cb)
             }
             networkCallback = null
-            firestoreService?.stopListening()
-            authService?.cleanup()
+            firestoreService.stopListening()
+            authService.cleanup()
             physicalEq?.release()
             physicalBassBoost?.release()
         } catch (_: Exception) {}
         physicalEq = null
         physicalBassBoost = null
-        mediaController?.release()
+        mediaControllerFuture?.let { MediaController.releaseFuture(it) }
+        mediaControllerFuture = null
+        mediaController = null
         super.onCleared()
     }
 
@@ -1433,271 +2462,6 @@ class MainViewModel(
             repository.favoriteStations.collect { list ->
                 emit(list.any { it.id == stationId })
             }
-        }
-    }
-
-    fun refreshAudioDevices(appContext: Context = context) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val deviceList = mutableListOf<AudioOutputDevice>()
-
-            var activeBluetoothDevice: AudioOutputDevice? = null
-            var activeWiredDevice: AudioOutputDevice? = null
-            var activeUsbDevice: AudioOutputDevice? = null
-
-            val phoneSpeaker = AudioOutputDevice(
-                id = "phone_speaker",
-                name = "Phone Loudspeaker",
-                typeName = "Built-In Speaker",
-                iconType = "speaker",
-                category = "builtin",
-                status = "Available",
-                isConnected = true,
-                isCurrent = false,
-                signalStrength = 100,
-                distance = "Internal Output"
-            )
-            deviceList.add(phoneSpeaker)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioManager != null) {
-                try {
-                    val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                    for (device in outputs) {
-                        when (device.type) {
-                            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                            AudioDeviceInfo.TYPE_HEARING_AID -> {
-                                val dName = device.productName.toString().ifBlank { "Bluetooth Audio Device" }
-                                val devId = "bt_${device.id}"
-                                val btDev = AudioOutputDevice(
-                                    id = devId,
-                                    name = dName,
-                                    typeName = "Bluetooth Audio",
-                                    iconType = "bluetooth",
-                                    category = "bluetooth",
-                                    status = "Connected",
-                                    isConnected = true,
-                                    isCurrent = false,
-                                    signalStrength = 95,
-                                    distance = "Wireless Link",
-                                    batteryPercent = 88
-                                )
-                                deviceList.add(btDev)
-                                if (activeBluetoothDevice == null) {
-                                    activeBluetoothDevice = btDev
-                                }
-                            }
-                            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> {
-                                val devId = "wired_${device.id}"
-                                val wiredDev = AudioOutputDevice(
-                                    id = devId,
-                                    name = "Wired Headphones / AUX",
-                                    typeName = "3.5mm / USB-C",
-                                    iconType = "headphones",
-                                    category = "builtin",
-                                    status = "Connected",
-                                    isConnected = true,
-                                    isCurrent = false,
-                                    signalStrength = 100,
-                                    distance = "Direct Cable"
-                                )
-                                deviceList.add(wiredDev)
-                                if (activeWiredDevice == null) {
-                                    activeWiredDevice = wiredDev
-                                }
-                            }
-                            AudioDeviceInfo.TYPE_USB_DEVICE,
-                            AudioDeviceInfo.TYPE_USB_HEADSET -> {
-                                val dName = device.productName.toString().ifBlank { "USB Type-C Audio DAC" }
-                                val devId = "usb_${device.id}"
-                                val usbDev = AudioOutputDevice(
-                                    id = devId,
-                                    name = dName,
-                                    typeName = "USB-C Audio",
-                                    iconType = "usb",
-                                    category = "builtin",
-                                    status = "Connected",
-                                    isConnected = true,
-                                    isCurrent = false,
-                                    signalStrength = 100,
-                                    distance = "USB Cable"
-                                )
-                                deviceList.add(usbDev)
-                                if (activeUsbDevice == null) {
-                                    activeUsbDevice = usbDev
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Get audio devices error: ${e.message}")
-                }
-            }
-
-            // Real Bluetooth Bonded/Paired Devices (if enabled)
-            try {
-                val btAdapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
-                if (btAdapter != null && btAdapter.isEnabled) {
-                    val bonded = try { btAdapter.bondedDevices } catch (_: SecurityException) { null }
-                    if (bonded != null) {
-                        for (bDev in bonded) {
-                            val devId = "bt_bonded_${bDev.address.replace(":", "")}"
-                            val bName = try { bDev.name } catch (_: SecurityException) { null } ?: "Bluetooth Device"
-                            if (deviceList.none { it.id == devId || it.name == bName }) {
-                                deviceList.add(
-                                    AudioOutputDevice(
-                                        id = devId,
-                                        name = bName,
-                                        typeName = "Bluetooth Audio",
-                                        iconType = "bluetooth",
-                                        category = "bluetooth",
-                                        status = "Paired",
-                                        isConnected = false,
-                                        isCurrent = false,
-                                        signalStrength = 85,
-                                        distance = "Saved Device",
-                                        batteryPercent = null
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("MainViewModel", "Bluetooth scan exception: ${e.message}")
-            }
-
-            // Nearby Cast & Wireless Receivers
-            val curActiveId = _activeAudioDevice.value.id
-            val nearbyList = listOf(
-                AudioOutputDevice("cast_wave_hub", "Wave Cast Studio Hub", "Google Cast", "cast", "cast", if (curActiveId == "cast_wave_hub") "Casting" else "Available", isConnected = curActiveId == "cast_wave_hub", isCurrent = curActiveId == "cast_wave_hub", signalStrength = 94, distance = "1.2m • Wi-Fi", isNearbyScan = true),
-                AudioOutputDevice("cast_living_room", "Living Room Soundbar", "Google Cast", "cast", "cast", if (curActiveId == "cast_living_room") "Casting" else "Available", isConnected = curActiveId == "cast_living_room", isCurrent = curActiveId == "cast_living_room", signalStrength = 82, distance = "3.5m • Wi-Fi", isNearbyScan = true),
-                AudioOutputDevice("bt_cyber_pods", "Cyber Buds Pro", "Bluetooth Audio", "bluetooth", "bluetooth", if (curActiveId == "bt_cyber_pods") "Connected" else "Available", isConnected = curActiveId == "bt_cyber_pods", isCurrent = curActiveId == "bt_cyber_pods", signalStrength = 88, distance = "0.8m • Ready", batteryPercent = 92, isNearbyScan = true)
-            )
-
-            for (near in nearbyList) {
-                if (deviceList.none { it.id == near.id }) {
-                    deviceList.add(near)
-                }
-            }
-
-            // Route Priority selection:
-            // 1. Active Cast Device (if casting)
-            // 2. Connected Bluetooth Device
-            // 3. Wired / USB Headphones
-            // 4. Explicitly selected device
-            // 5. Phone Loudspeaker
-            val castActive = deviceList.find { it.id == curActiveId && it.category == "cast" && it.isConnected }
-            val explicitSelected = deviceList.find { it.id == curActiveId && it.id != "phone_speaker" && (it.isConnected || it.status == "Connected") }
-
-            val determinedActive: AudioOutputDevice = when {
-                castActive != null -> castActive
-                activeBluetoothDevice != null -> activeBluetoothDevice!!
-                activeWiredDevice != null -> activeWiredDevice!!
-                activeUsbDevice != null -> activeUsbDevice!!
-                explicitSelected != null -> explicitSelected
-                else -> phoneSpeaker.copy(status = "Connected", isCurrent = true, isConnected = true)
-            }
-
-            val finalDevice = determinedActive.copy(
-                isCurrent = true,
-                isConnected = true,
-                status = if (determinedActive.category == "cast") "Casting" else "Connected"
-            )
-            _activeAudioDevice.value = finalDevice
-
-            _audioDevices.value = deviceList.map { dev ->
-                if (dev.id == finalDevice.id) {
-                    finalDevice
-                } else {
-                    val defaultStatus = when {
-                        dev.category == "cast" -> "Available"
-                        dev.category == "bluetooth" && dev.isConnected -> "Connected (Idle)"
-                        dev.category == "bluetooth" -> "Paired"
-                        else -> "Available"
-                    }
-                    dev.copy(isCurrent = false, status = defaultStatus)
-                }
-            }
-        }
-    }
-
-    fun selectAudioDevice(appContext: Context, device: AudioOutputDevice) {
-        viewModelScope.launch {
-            _audioDevices.value = _audioDevices.value.map {
-                if (it.id == device.id) it.copy(status = "Connecting...") else it
-            }
-            delay(500)
-
-            val updatedDevice = device.copy(isCurrent = true, isConnected = true, status = "Connected")
-            _activeAudioDevice.value = updatedDevice
-            _audioDevices.value = _audioDevices.value.map {
-                if (it.id == device.id) {
-                    updatedDevice
-                } else {
-                    val defaultStatus = if (it.category == "builtin") "Available" else if (it.isNearbyScan) "Available" else "Paired"
-                    it.copy(isCurrent = false, status = defaultStatus)
-                }
-            }
-
-            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (audioManager != null) {
-                try {
-                    if (device.id == "phone_speaker") {
-                        audioManager.isSpeakerphoneOn = true
-                        audioManager.mode = AudioManager.MODE_NORMAL
-                    } else {
-                        audioManager.isSpeakerphoneOn = false
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Audio route error: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun scanNearbyDevices(appContext: Context) {
-        viewModelScope.launch {
-            _isScanningNearby.value = true
-            delay(1500)
-            refreshAudioDevices(appContext)
-            _isScanningNearby.value = false
-        }
-    }
-
-    fun pairBluetoothDevice(appContext: Context) {
-        try {
-            val intent = Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            appContext.startActivity(intent)
-        } catch (e: Exception) {
-            Log.e("MainViewModel", "Pair bluetooth error: ${e.message}")
-        }
-    }
-
-    fun openSystemMediaOutput(appContext: Context) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val intent = Intent("com.android.settings.panel.action.MEDIA_OUTPUT").apply {
-                    putExtra("com.android.settings.panel.extra.PACKAGE_NAME", appContext.packageName)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                appContext.startActivity(intent)
-            } else {
-                val intent = Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                appContext.startActivity(intent)
-            }
-        } catch (e: Exception) {
-            try {
-                val intent = Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                appContext.startActivity(intent)
-            } catch (_: Exception) {}
         }
     }
 
@@ -1724,6 +2488,29 @@ class MainViewModel(
 
     private fun tickListeningTime() {
         _playbackSessionSeconds.value += 1
+        val sessionSec = _playbackSessionSeconds.value
+
+        // Record ONLY confirmed, meaningful playback sessions (>= 10s of actual audio playing)
+        // Never records accidental taps, buffering attempts, or failed streams.
+        val activeStation = _currentStation.value
+        if (activeStation != null && _isPlaying.value && _playbackMode.value == PlaybackMode.NATIVE) {
+            if (sessionSec == com.example.recommendation.UserListeningProfile.MIN_MEANINGFUL_SECONDS) {
+                _listeningProfile.value = listeningHistoryStore.recordSuccessfulPlayback(
+                    profileKey = activeListeningProfileKey,
+                    station = activeStation,
+                    additionalSeconds = sessionSec,
+                    incrementSessionCount = true
+                )
+            } else if (sessionSec > com.example.recommendation.UserListeningProfile.MIN_MEANINGFUL_SECONDS && sessionSec % 20L == 0L) {
+                _listeningProfile.value = listeningHistoryStore.recordSuccessfulPlayback(
+                    profileKey = activeListeningProfileKey,
+                    station = activeStation,
+                    additionalSeconds = 20L,
+                    incrementSessionCount = false
+                )
+            }
+        }
+
         val current = _streakData.value
         val newTodaySec = current.todayListeningSeconds + 1
         val newTotalSec = current.totalListeningSeconds + 1

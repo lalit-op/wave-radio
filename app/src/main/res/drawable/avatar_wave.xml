@@ -1,0 +1,87 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="128dp"
+    android:height="128dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+
+    <!-- Deep Teal & Cyan Backdrop -->
+    <path android:pathData="M64,0 A64,64 0 1,1 63.99,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="14"
+                android:startY="10"
+                android:endX="114"
+                android:endY="118"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF0EA5E9" />
+                <item android:offset="0.5" android:color="#FF0D9488" />
+                <item android:offset="1.0" android:color="#FF082F49" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft Cyan Radial Illumination -->
+    <path android:pathData="M64,14 A50,50 0 1,1 63.99,14 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="64"
+                android:centerY="64"
+                android:gradientRadius="52"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#5567E8F9" />
+                <item android:offset="0.6" android:color="#2214B8A6" />
+                <item android:offset="1.0" android:color="#00082F49" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Concentric Acoustic Rings -->
+    <path
+        android:pathData="M64,18 A46,46 0 1,1 63.99,18 Z"
+        android:strokeWidth="1.4"
+        android:strokeColor="#2EBAE6FD" />
+    <path
+        android:pathData="M64,30 A34,34 0 1,1 63.99,30 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#28CCFBF1" />
+
+    <!-- Flowing Upper Harmonic Wave -->
+    <path
+        android:pathData="M14,66 C26,46 38,46 50,64 C62,82 74,82 86,62 C96,46 106,48 114,62"
+        android:strokeWidth="3.2"
+        android:strokeColor="#66A5F3FC"
+        android:strokeLineCap="round" />
+
+    <!-- Primary Symmetrical Musical Waveform Bars (Wave Radio Inspired) -->
+    <path
+        android:pathData="M31,56 L31,72 M42,46 L42,82 M53,36 L53,92 M64,28 L64,100 M75,36 L75,92 M86,46 L86,82 M97,56 L97,72"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="30"
+                android:startY="28"
+                android:endX="98"
+                android:endY="100"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFECFEFF" />
+                <item android:offset="0.5" android:color="#FF67E8F9" />
+                <item android:offset="1.0" android:color="#FF5EEAD4" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Flowing Lower Harmonic Wave -->
+    <path
+        android:pathData="M14,74 C28,90 42,88 56,70 C70,52 84,54 98,72 C104,80 110,80 116,74"
+        android:strokeWidth="2.2"
+        android:strokeColor="#5599F6E4"
+        android:strokeLineCap="round" />
+
+    <!-- Delicate Inner Border Rim -->
+    <path
+        android:pathData="M64,2 A62,62 0 1,1 63.99,2 Z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#33FFFFFF" />
+</vector>

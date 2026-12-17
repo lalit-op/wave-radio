@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
@@ -22,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -45,6 +47,7 @@ import coil.request.ImageRequest
 import com.example.R
 import com.example.data.Station
 import com.example.playback.PlaybackMode
+import com.example.playback.WavePlaybackState
 import com.example.ui.theme.CyberTheme
 import kotlin.math.cos
 import kotlin.math.sin
@@ -239,59 +242,85 @@ fun CompactGlassMediaPlayerCard(
     onNext: () -> Unit,
     onClickCard: () -> Unit,
     modifier: Modifier = Modifier,
+    playbackState: WavePlaybackState = when {
+        isPlaying -> WavePlaybackState.PLAYING
+        isLoading -> WavePlaybackState.BUFFERING
+        else -> WavePlaybackState.IDLE
+    },
+    onRetry: () -> Unit = onPlayPause,
+    reduceAnimations: Boolean = false,
     webMetadataTitle: String = "",
     webMetadataArtist: String = "",
     webMetadataArtwork: String = "",
     isWebMode: Boolean = false
 ) {
-    // 1. Animated Edge-Lighting angle (cycling orange -> pink -> purple -> blue)
-    val infiniteTransition = rememberInfiniteTransition(label = "edge_lighting_transition")
-    val edgeAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "edge_lighting_angle"
-    )
-
-    // Edge-lighting sweep gradient (subtle, elegant, strictly around border)
-    val edgeLightingBrush = remember(edgeAngle) {
-        val sweepColors = listOf(
-            CyberTheme.WaveOrange,
-            CyberTheme.WavePink,
-            CyberTheme.WavePurple,
-            CyberTheme.WaveBlue,
-            CyberTheme.WaveOrange
-        )
-        Brush.sweepGradient(
-            colors = sweepColors
-        )
+    val edgeAngle = if (reduceAnimations) {
+        0f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "edge_lighting_transition")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 6500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "edge_lighting_angle"
+        ).value
     }
 
-    // Circular Playback Ring pulse animation
-    val ringPulse by infiniteTransition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ring_pulse"
-    )
+    val ringPulse = if (reduceAnimations) {
+        0.95f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "ring_pulse_transition")
+        infiniteTransition.animateFloat(
+            initialValue = 0.85f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "ring_pulse"
+        ).value
+    }
+
+    val isFailure = !isWebMode && playbackState.isRecoverableFailure
+    val isConnectingOrBuffering = !isWebMode && (isLoading || playbackState.isLoadingOrRecovering)
+    val effectiveIsPlaying = if (isWebMode) isPlaying else (isPlaying && playbackState == WavePlaybackState.PLAYING)
+
+    val statusBadgeText = when {
+        isWebMode && effectiveIsPlaying -> "WEB LIVE"
+        isWebMode -> "PAUSED"
+        playbackState == WavePlaybackState.PLAYING -> "LIVE"
+        playbackState == WavePlaybackState.SWITCHING_STATION -> "SWITCHING"
+        playbackState == WavePlaybackState.CONNECTING -> "CONNECTING"
+        playbackState == WavePlaybackState.BUFFERING -> "BUFFERING"
+        playbackState == WavePlaybackState.RECONNECTING -> "RECONNECTING"
+        playbackState == WavePlaybackState.STATION_UNAVAILABLE -> "UNAVAILABLE"
+        playbackState == WavePlaybackState.NETWORK_UNAVAILABLE -> "NO INTERNET"
+        playbackState == WavePlaybackState.PLAYBACK_FAILED -> "FAILED"
+        playbackState == WavePlaybackState.PAUSED -> "PAUSED"
+        else -> if (effectiveIsPlaying) "LIVE" else "READY"
+    }
+
+    val statusDotColor = when {
+        effectiveIsPlaying -> Color(0xFF00E676)
+        isFailure -> Color(0xFFFF5252)
+        isConnectingOrBuffering -> CyberTheme.WaveOrange
+        else -> Color(0x88FFFFFF)
+    }
 
     val cardShape = remember { RoundedCornerShape(22.dp) }
     val displayTitle = if (isWebMode && webMetadataTitle.isNotBlank()) {
         webMetadataTitle
     } else {
-        station?.name?.ifBlank { "Vividh Bharati (विविध भारती)" } ?: "Vividh Bharati (विविध भारती)"
+        station?.name?.ifBlank { "Wave Radio" } ?: "Wave Radio"
     }
 
-    val displaySubtitle = if (isWebMode && webMetadataArtist.isNotBlank()) {
-        webMetadataArtist
-    } else {
-        station?.slogan?.ifBlank { station.category.ifBlank { "All India Radio (AIR)" } } ?: "All India Radio (AIR)"
+    val displaySubtitle = when {
+        isWebMode && webMetadataArtist.isNotBlank() -> webMetadataArtist
+        isFailure -> "Tap retry or skip station"
+        else -> station?.category?.ifBlank { station.slogan.ifBlank { "Live Radio" } } ?: "Live Radio"
     }
 
     val displayLogo = if (isWebMode && webMetadataArtwork.isNotBlank()) {
@@ -304,22 +333,30 @@ fun CompactGlassMediaPlayerCard(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 640.dp)
+            .testTag("mini_player_card")
             .shadow(
                 elevation = 12.dp,
                 shape = cardShape,
                 ambientColor = Color(0x66000000),
-                spotColor = Color(0x33FF7A00)
+                spotColor = if (isFailure) Color(0x33FF5252) else Color(0x33FF7A00)
             )
-            // Animated Gradient Edge-Lighting outer border
             .drawWithCache {
-                val strokeWidth = 2.dp.toPx()
-                val sweepColors = listOf(
-                    CyberTheme.WaveOrange,
-                    CyberTheme.WavePink,
-                    CyberTheme.WavePurple,
-                    CyberTheme.WaveBlue,
-                    CyberTheme.WaveOrange
-                )
+                val strokeWidth = 1.8.dp.toPx()
+                val sweepColors = if (isFailure) {
+                    listOf(
+                        Color(0xFFFF5252),
+                        CyberTheme.WaveOrange,
+                        Color(0xFFFF5252)
+                    )
+                } else {
+                    listOf(
+                        CyberTheme.WaveOrange,
+                        CyberTheme.WavePink,
+                        CyberTheme.WavePurple,
+                        CyberTheme.WaveBlue,
+                        CyberTheme.WaveOrange
+                    )
+                }
                 val matrix = androidx.compose.ui.graphics.Matrix()
                 matrix.reset()
                 matrix.rotateZ(edgeAngle)
@@ -331,7 +368,6 @@ fun CompactGlassMediaPlayerCard(
 
                 onDrawWithContent {
                     drawContent()
-                    // Draw outer edge lighting stroke strictly along border
                     drawRoundRect(
                         brush = sweep,
                         style = Stroke(width = strokeWidth),
@@ -339,40 +375,35 @@ fun CompactGlassMediaPlayerCard(
                     )
                 }
             }
-            // Obsidian dark translucent glassmorphism background (center remains dark and readable)
             .clip(cardShape)
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xF2121524), // Dark obsidian glass
-                        Color(0xF2090B14)
+                        Color(0xF5121524),
+                        Color(0xF5090B14)
                     )
                 )
             )
             .clickable(onClick = onClickCard)
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // ============================================================
-            // 1. CIRCULAR PLAYBACK RING WITH CHANNEL LOGO
-            // ============================================================
+            // 1. Circular Station Artwork with Live Ring
             Box(
-                modifier = Modifier
-                    .size(52.dp),
+                modifier = Modifier.size(48.dp),
                 contentAlignment = Alignment.Center
             ) {
-                // Outer subtle circular playback indicator ring
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val strokeW = 2.dp.toPx()
                     val ringRadius = (size.minDimension / 2f) - (strokeW / 2f)
 
-                    val ringColor = if (isPlaying) {
-                        Color(0xFFFF7A00).copy(alpha = 0.85f * ringPulse)
-                    } else {
-                        Color(0x33FFFFFF)
+                    val ringColor = when {
+                        effectiveIsPlaying -> CyberTheme.WaveOrange.copy(alpha = 0.85f * ringPulse)
+                        isFailure -> Color(0xAAFF5252)
+                        else -> Color(0x33FFFFFF)
                     }
 
                     drawCircle(
@@ -381,7 +412,7 @@ fun CompactGlassMediaPlayerCard(
                         style = Stroke(width = strokeW)
                     )
 
-                    if (isPlaying) {
+                    if (effectiveIsPlaying) {
                         drawCircle(
                             brush = Brush.sweepGradient(
                                 listOf(
@@ -391,20 +422,26 @@ fun CompactGlassMediaPlayerCard(
                                 )
                             ),
                             radius = ringRadius,
-                            style = Stroke(width = strokeW * 1.5f)
+                            style = Stroke(width = strokeW * 1.4f)
                         )
                     }
                 }
 
-                // Inner circular station logo container
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(Color(0xFF151828)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (displayLogo.isNotBlank()) {
+                    if (station != null && !isWebMode) {
+                        StationLogoImage(
+                            station = station,
+                            thumbnailSizeDp = 40.dp,
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (displayLogo.isNotBlank()) {
                         AsyncImage(
                             model = ImageRequest.Builder(LocalContext.current)
                                 .data(displayLogo)
@@ -419,7 +456,7 @@ fun CompactGlassMediaPlayerCard(
                             imageVector = Icons.Default.Radio,
                             contentDescription = null,
                             tint = Color(0xFFFF7A00),
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -427,15 +464,12 @@ fun CompactGlassMediaPlayerCard(
 
             Spacer(modifier = Modifier.width(10.dp))
 
-            // ============================================================
-            // 2. STATION CONTENT & LIVE BADGE
-            // ============================================================
+            // 2. Station Name & Honest Live/Failure Status
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .padding(end = 6.dp)
             ) {
-                // Live status pill badge
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -444,24 +478,25 @@ fun CompactGlassMediaPlayerCard(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(if (isPlaying) Color(0xFFFF1744) else Color(0x66FF1744))
+                            .background(statusDotColor)
                     )
                     Text(
-                        text = "LIVE",
+                        text = statusBadgeText,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 0.8.sp,
-                        color = if (isPlaying) Color(0xFFFF3D00) else Color(0x88FFFFFF)
+                        letterSpacing = 0.7.sp,
+                        color = statusDotColor,
+                        maxLines = 1
                     )
                     Text(
                         text = "•",
                         fontSize = 9.sp,
-                        color = Color(0x66FFFFFF)
+                        color = Color(0x55FFFFFF)
                     )
                     Text(
                         text = displaySubtitle,
                         fontSize = 10.sp,
-                        color = Color(0xBBFFFFFF),
+                        color = if (isFailure) Color(0xFFFFAB91) else Color(0xBBFFFFFF),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -469,7 +504,6 @@ fun CompactGlassMediaPlayerCard(
 
                 Spacer(modifier = Modifier.height(2.dp))
 
-                // Station Title
                 Text(
                     text = displayTitle,
                     fontSize = 13.5.sp,
@@ -480,53 +514,59 @@ fun CompactGlassMediaPlayerCard(
                 )
             }
 
-            // ============================================================
-            // 3. ANIMATED AUDIO WAVEFORM EQUALIZER
-            // ============================================================
-            AnimatedAudioWaveform(
-                isPlaying = isPlaying,
-                modifier = Modifier.padding(end = 10.dp),
-                barCount = 6,
-                maxBarHeight = 18.dp,
-                barWidth = 2.5.dp,
-                barSpacing = 2.dp
-            )
+            // 3. Audio Waveform (only active when actually playing & animations enabled)
+            if (!reduceAnimations && !isFailure) {
+                AnimatedAudioWaveform(
+                    isPlaying = effectiveIsPlaying,
+                    modifier = Modifier.padding(end = 8.dp),
+                    barCount = 5,
+                    maxBarHeight = 16.dp,
+                    barWidth = 2.5.dp,
+                    barSpacing = 2.dp
+                )
+            }
 
-            // ============================================================
-            // 4. HEXAGONAL PLAYBACK CONTROLS (Prev, Play/Pause, Next)
-            // ============================================================
+            // 4. Transport Controls (Previous, Play/Pause/Retry, Next)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Hexagonal Previous Button
                 HexagonalControlButton(
                     icon = Icons.Default.SkipPrevious,
                     contentDescription = "Previous Station",
                     onClick = onPrev,
-                    size = 32.dp,
-                    iconSize = 16.dp,
+                    modifier = Modifier.testTag("mini_player_prev"),
+                    size = 34.dp,
+                    iconSize = 17.dp,
                     isPrimary = false
                 )
 
-                // Hexagonal Play/Pause Button (Primary)
                 HexagonalControlButton(
-                    icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause" else "Play",
-                    onClick = onPlayPause,
-                    size = 40.dp,
+                    icon = when {
+                        isFailure -> Icons.Default.Refresh
+                        effectiveIsPlaying -> Icons.Default.Pause
+                        else -> Icons.Default.PlayArrow
+                    },
+                    contentDescription = when {
+                        isFailure -> "Retry Station"
+                        effectiveIsPlaying -> "Pause"
+                        else -> "Play"
+                    },
+                    onClick = if (isFailure) onRetry else onPlayPause,
+                    modifier = Modifier.testTag("mini_player_play_pause"),
+                    size = 42.dp,
                     iconSize = 22.dp,
                     isPrimary = true,
-                    isLoading = isLoading && !isWebMode
+                    isLoading = isConnectingOrBuffering
                 )
 
-                // Hexagonal Next Button
                 HexagonalControlButton(
                     icon = Icons.Default.SkipNext,
                     contentDescription = "Next Station",
                     onClick = onNext,
-                    size = 32.dp,
-                    iconSize = 16.dp,
+                    modifier = Modifier.testTag("mini_player_next"),
+                    size = 34.dp,
+                    iconSize = 17.dp,
                     isPrimary = false
                 )
             }
@@ -718,15 +758,12 @@ fun ExpandedGlassMediaCard(
                         .background(Color(0xFF141726)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (station?.logo?.isNotBlank() == true) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(LocalContext.current)
-                                .data(station.logo)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
+                    if (station != null) {
+                        StationLogoImage(
+                            station = station,
+                            thumbnailSizeDp = 126.dp,
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxSize()
                         )
                     } else {
                         Icon(
